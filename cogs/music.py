@@ -15,6 +15,7 @@ import discord
 import yt_dlp
 from discord import app_commands
 from discord.ext import commands
+from yt_dlp.extractor.youtube import YoutubeIE, YoutubeSearchIE
 
 from cogs.messages import PublicMessageError
 from cogs.music_controls import PlaybackInput, PlaybackView
@@ -32,6 +33,7 @@ YDL_OPTS = {
     "no_warnings": True,
     "default_search": "ytsearch",
     "source_address": "0.0.0.0",
+    "js_runtimes": {"deno": {}, "node": {}},
 }
 FFMPEG_OPTS = {
     "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
@@ -59,7 +61,15 @@ def fmt_duration(seconds: int | None) -> str:
 
 def extract_info(query: str) -> dict:
     """Blocking: look up a URL or search term, return the first result's info."""
-    with yt_dlp.YoutubeDL(YDL_OPTS) as ydl:
+    opts = YDL_OPTS
+    if not urlparse(query).scheme or YoutubeIE.suitable(query) or YoutubeSearchIE.suitable(query):
+        # YouTube can return direct audio URLs that reject playback. Prefer HLS.
+        opts = {
+            **YDL_OPTS,
+            "format": "bestaudio[protocol^=m3u8]/best[protocol^=m3u8]/bestaudio/best",
+            "extractor_args": {"youtube": {"player_client": ["web_embedded", "default"]}},
+        }
+    with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(query, download=False)
     if "entries" in info:
         entries = [e for e in info["entries"] if e]
