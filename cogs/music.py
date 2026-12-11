@@ -9,7 +9,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse
 
 import discord
 import yt_dlp
@@ -61,8 +61,15 @@ def fmt_duration(seconds: int | None) -> str:
 
 def extract_info(query: str) -> dict:
     """Blocking: look up a URL or search term, return the first result's info."""
+    parsed = urlparse(query)
+    if "list=" in parsed.query:
+        # yt-dlp otherwise treats a watch link with a list as a tab, not a video.
+        params = [(key, value) for key, value in parse_qsl(parsed.query, keep_blank_values=True) if key != "list"]
+        single_video = parsed._replace(query=urlencode(params)).geturl()
+        if YoutubeIE.suitable(single_video):
+            query = single_video
     opts = YDL_OPTS
-    if not urlparse(query).scheme or YoutubeIE.suitable(query) or YoutubeSearchIE.suitable(query):
+    if not parsed.scheme or YoutubeIE.suitable(query) or YoutubeSearchIE.suitable(query):
         # YouTube can return direct audio URLs that reject playback. Prefer HLS.
         opts = {
             **YDL_OPTS,
@@ -328,21 +335,25 @@ class Music(commands.Cog):
             state.idle_task = None
         await self.disconnect(guild)
 
-    async def announce(self, state: GuildState, text: str, first: discord.WebhookMessage | None = None):
-        """Keep one canonical panel, reusing it while songs change."""
+    async def announce(
+        self, state: GuildState, text: str, first: discord.WebhookMessage | None = None, *, fresh: bool = False,
+    ):
+        """Post or update the server's playback panel in its current text channel."""
         channel = state.text_channel
         if channel is None:
             return
         async with self.panel_locks.setdefault(channel.guild.id, asyncio.Lock()):
             await self.restore_panel(channel.guild, state)
-            await self.update_panel(state, text, first)
+            await self.update_panel(state, text, first, fresh=fresh)
 
-    async def update_panel(self, state: GuildState, text: str, first: discord.WebhookMessage | None):
+    async def update_panel(
+        self, state: GuildState, text: str, first: discord.WebhookMessage | None, *, fresh: bool,
+    ):
         channel = state.text_channel
         state.notice = text
         guild = channel.guild
         previous = state.panel
-        panel = previous if previous and previous.channel.id == channel.id else first
+        panel = None if fresh else (previous if previous and previous.channel.id == channel.id else first)
         if panel is not None:
             try:
                 await self.bot.messages.edit(
@@ -446,7 +457,7 @@ class Music(commands.Cog):
                     header += f"Couldn't play **{track.title}**, skipping.\n"
                     continue
                 await track.lyrics.start()
-                await self.announce(state, header.rstrip(), first)
+                await self.announce(state, header.rstrip(), first, fresh=track is not previous)
                 return
 
     async def clear_tracks(self, state: GuildState, reason: str):
