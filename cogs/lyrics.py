@@ -192,7 +192,7 @@ async def lookup_lyrics(info: dict) -> Lyrics:
     return Lyrics()
 
 
-class ClockedPCM(discord.AudioSource):
+class ClockedOpus(discord.AudioSource):
     def __init__(self, source: discord.AudioSource, session: LyricsSession):
         self.source = source
         self.session = session
@@ -201,13 +201,17 @@ class ClockedPCM(discord.AudioSource):
 
     def read(self) -> bytes:
         data = self.source.read()
-        # Discord's PCM stream is 48 kHz, stereo, signed 16-bit (192000 bytes/s).
-        # AudioPlayer does not call read while paused: no wall-clock drift.
-        self.session.pcm_bytes += len(data)
+        if not self.session.frames:
+            # discord.py's Ogg reader also yields container headers. Don't send them to voice.
+            while data.startswith((b"OpusHead", b"OpusTags")):
+                data = self.source.read()
+        # Each audio packet contains 20 ms; pausing stops reads.
+        if data:
+            self.session.frames += 1
         return data
 
     def is_opus(self) -> bool:
-        return False
+        return True
 
     def cleanup(self) -> None:
         with self.cleanup_lock:
@@ -285,7 +289,7 @@ class LyricsSession:
         self.title = title
         self.pages = lyric_pages(lyrics.plain.splitlines())
         self.times = [time for time, _ in lyrics.synced]
-        self.pcm_bytes = 0
+        self.frames = 0
         self.page = 0
         self.live = bool(lyrics.synced)
         self.playing = False
@@ -297,16 +301,24 @@ class LyricsSession:
         self.finish_lock = asyncio.Lock()
         self.view = LyricsView(self)
         self.updater: asyncio.Task | None = None
-        self.source: ClockedPCM | None = None
+        self.source: ClockedOpus | None = None
 
     def wrap_source(self, source: discord.AudioSource) -> discord.AudioSource:
-        if source.is_opus():
-            raise TypeError("LyricsSession requires a decoded PCM source")
+        self.close_source()
+        self.frames = 0
+        self.source = ClockedOpus(source, self)
+        return self.source
+
+    def close_source(self) -> None:
         if self.source:
             self.source.cleanup()
-        self.pcm_bytes = 0
-        self.source = ClockedPCM(source, self)
-        return self.source
+            self.source = None
+
+    def release_audio(self) -> None:
+        self.close_source()
+
+    def lyric_index(self) -> int:
+        return bisect.bisect_right(self.times, self.frames / 50) - 1
 
     def embed(self) -> discord.Embed:
         status = self.reason if self.finished else ("Playing" if self.playing else "Queued")
@@ -318,7 +330,7 @@ class LyricsSession:
         elif self.lyrics is None:
             result.description = "Looking up lyrics…"
         elif self.live and self.lyrics.synced:
-            index = bisect.bisect_right(self.times, self.pcm_bytes / 192000) - 1
+            index = self.lyric_index()
             previous = self.lyrics.synced[index - 1][1] if index > 0 else ""
             current = self.lyrics.synced[index][1] if index >= 0 else "Waiting for the first lyric…"
             following = self.lyrics.synced[index + 1][1] if index + 1 < len(self.lyrics.synced) else ""
@@ -350,7 +362,7 @@ class LyricsSession:
             if self.message is None:
                 await self.publish()
             else:
-                self.updater = asyncio.create_task(self.update_loop())
+                self.start_updates()
         elif self.message:
             await self.client.messages.edit(self.message, embed=self.embed(), view=self.view)
 
@@ -358,18 +370,19 @@ class LyricsSession:
         self.message = await self.client.messages.send(
             self.channel, embed=self.embed(), view=self.view,
         )
-        self.updater = asyncio.create_task(self.update_loop())
+        if self.lyrics is None or self.playing:
+            self.start_updates()
 
-    async def start(self) -> None:
+    def start_updates(self) -> None:
+        if self.updater is None or self.updater.done():
+            self.updater = asyncio.create_task(self.update_loop())
+
+    def start(self) -> None:
         if self.finished:
             raise RuntimeError("This lyrics session has already been cleaned up")
         self.playing = True
-        if not self.enabled:
-            return
-        if self.updater:
-            self.updater.cancel()
-            await asyncio.gather(self.updater, return_exceptions=True)
-        self.updater = asyncio.create_task(self.update_loop())
+        if self.enabled:
+            self.start_updates()
 
     async def update_loop(self) -> None:
         previous = None
@@ -381,15 +394,19 @@ class LyricsSession:
                 self.live = bool(self.lyrics.synced)
             while not self.finished and self.enabled:
                 async with self.lock:
-                    rendered = self.embed()
-                    signature = rendered.to_dict()
+                    signature = self.playing, self.lyric_index() if self.live else None
                     if self.message and signature != previous:
                         self.view.refresh()
                         try:
-                            await self.client.messages.edit(self.message, embed=rendered, view=self.view)
+                            await self.client.messages.edit(self.message, embed=self.embed(), view=self.view)
                             previous = signature
                         except PublicMessageError as error:
                             log.info("Couldn't update lyrics: %s", error)
+                    if signature[0] != self.playing:
+                        continue
+                    # Queued tracks restart updates on playback; plain lyrics don't need a timer.
+                    if not self.playing or not self.times:
+                        return
                 await asyncio.sleep(2.1)
         except asyncio.CancelledError:
             raise
@@ -415,4 +432,7 @@ class LyricsSession:
                         except PublicMessageError:
                             log.info("Couldn't disable terminal lyric controls", exc_info=True)
             finally:
-                self.view.stop()
+                try:
+                    self.release_audio()
+                finally:
+                    self.view.stop()
