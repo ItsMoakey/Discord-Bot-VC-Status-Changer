@@ -10,21 +10,19 @@ import signal
 import subprocess
 import sys
 import tempfile
+from collections import OrderedDict
 from pathlib import Path
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.music import Track, is_playlist_url
+from cogs.karaoke_search import PreparationError, discover_karaoke
+from cogs.lyrics import LyricsSession
 from cogs.messages import PublicMessageError
-from cogs.lyrics import Lyrics, LyricsSession, lookup_lyrics
+from cogs.music import Track, is_playlist_url
 
 log = logging.getLogger("musicbot.karaoke")
-
-
-class PreparationError(Exception):
-    """An error with a safe, actionable explanation for the command's user."""
 
 
 # Use the same download defaults as music, but in a killable interpreter rather
@@ -33,7 +31,7 @@ DOWNLOAD_WORKER = r'''
 import json, math, sys
 from pathlib import Path
 import yt_dlp
-from cogs.music import YDL_OPTS
+from cogs.music import YDL_OPTS, single_video_url
 root = Path(sys.argv[2])
 def finite_song(info, *, incomplete=False):
     if info.get("is_live") or info.get("is_upcoming") or info.get("live_status") in {"is_live", "is_upcoming"}:
@@ -45,7 +43,7 @@ options = {**YDL_OPTS, "noplaylist": True, "playlistend": 1,
            "outtmpl": str(root / "source.%(ext)s"),
            "overwrites": True, "match_filter": finite_song}
 with yt_dlp.YoutubeDL(options) as ydl:
-    info = ydl.extract_info(sys.argv[1], download=False)
+    info = ydl.extract_info(single_video_url(sys.argv[1]), download=False)
     if isinstance(info, dict) and "entries" in info:
         if info.get("extractor_key") != "YoutubeSearch":
             raise RuntimeError("Playlist links are unsupported; choose one song or enter search words.")
@@ -141,7 +139,7 @@ async def run_process(args: list[str], root: Path, stage: str) -> None:
                 "cuda requires compatible CUDA/ROCm PyTorch and drivers (Vulkan is unsupported). The original vocals were not played."
             )
         if stage == "ffmpeg":
-            raise PreparationError("FFmpeg could not decode this audio. Check the bot's FFmpeg installation and console error.")
+            raise PreparationError("FFmpeg could not decode the source or encode the instrumental. Check that FFmpeg includes libopus and see the console error.")
         raise PreparationError(
             "Audio could not be downloaded. Use search words or one supported song link, not a playlist "
             "or live/upcoming stream. The media may be private, restricted, or unavailable; "
@@ -149,60 +147,111 @@ async def run_process(args: list[str], root: Path, stage: str) -> None:
         )
 
 
-async def prepare_audio(query: str, root: Path) -> tuple[dict, str, Lyrics]:
-    if is_playlist_url(query):
-        raise PreparationError("Karaoke prepares one song at a time. Use a song link or search words, not a playlist link.")
-    await run_process([sys.executable, "-c", DOWNLOAD_WORKER, query, str(root)], root, "download")
-    info = json.loads((root / "metadata.json").read_text(encoding="utf-8"))
-    source = Path(info["download_path"]).resolve()
-    if not source.is_relative_to(root.resolve()) or not source.is_file():
-        raise PreparationError("The download did not produce a usable local audio file.")
-    lyrics_task = asyncio.create_task(lookup_lyrics(info))
+class Instrumental:
+    """One immutable file, retained by the cache or by queued and playing tracks."""
+
+    def __init__(self, info: dict, temporary: tempfile.TemporaryDirectory, audio_path: Path):
+        self.info = info
+        self.temporary = temporary
+        self.audio_path = str(audio_path)
+        self.size = audio_path.stat().st_size
+        self.users = 1
+        self.cached = False
+
+    def release(self) -> None:
+        self.users -= 1
+        self.cleanup_if_unused()
+
+    def cleanup_if_unused(self) -> None:
+        if not self.cached and self.users == 0:
+            self.temporary.cleanup()
+
+
+class InstrumentalCache:
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.size = 0
+        self.entries: OrderedDict[str, Instrumental] = OrderedDict()
+
+    def acquire(self, url: str) -> Instrumental | None:
+        item = self.entries.get(url)
+        if item is not None:
+            self.entries.move_to_end(url)
+            item.users += 1
+        return item
+
+    def remember(self, item: Instrumental) -> None:
+        url = item.info["webpage_url"]
+        if item.size > self.limit or url in self.entries:
+            return
+        while self.size + item.size > self.limit:
+            self.evict_oldest()
+        self.entries[url] = item
+        item.cached = True
+        self.size += item.size
+
+    def evict_oldest(self) -> None:
+        _, item = self.entries.popitem(last=False)
+        self.size -= item.size
+        item.cached = False
+        item.cleanup_if_unused()
+
+    def clear(self) -> None:
+        while self.entries:
+            self.evict_oldest()
+
+
+async def prepare_audio(query: str) -> Instrumental:
+    temporary = tempfile.TemporaryDirectory(prefix="discord-karaoke-")
+    audio_path = Path(temporary.name) / "instrumental.opus"
+    ffmpeg = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-threads", "1"]
     try:
-        wav = root / "input.wav"
-        await run_process([
-            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-            "-i", str(source), "-vn", "-ar", "44100", "-ac", "2", str(wav),
-        ], root, "ffmpeg")
-        await run_process([
-            sys.executable, str(Path(__file__).with_name("karaoke_worker.py")), str(root / "stems"), str(wav),
-        ], root, "separation")
-        instrumental = root / "stems" / "no_vocals.wav"
-        if not instrumental.is_file() or instrumental.stat().st_size <= 44:
-            raise PreparationError("Separation finished without a usable no_vocals.wav. Check its console output; no original audio was queued.")
-        lyrics = await lyrics_task
-        return info, str(instrumental), lyrics
+        with tempfile.TemporaryDirectory(dir=temporary.name) as work:
+            root = Path(work)
+            await run_process([sys.executable, "-c", DOWNLOAD_WORKER, query, work], root, "download")
+            info = json.loads((root / "metadata.json").read_text(encoding="utf-8"))
+            source = Path(info.pop("download_path")).resolve()
+            if not source.is_relative_to(root.resolve()) or not source.is_file():
+                raise PreparationError("The download did not produce a usable local audio file.")
+            wav = root / "input.wav"
+            await run_process([*ffmpeg, "-i", str(source), "-vn", "-ar", "44100", "-ac", "2", str(wav)], root, "ffmpeg")
+            source.unlink()
+            await run_process([
+                sys.executable, str(Path(__file__).with_name("karaoke_worker.py")), str(root / "stems"), str(wav),
+            ], root, "separation")
+            instrumental = root / "stems" / "no_vocals.wav"
+            if not instrumental.is_file() or instrumental.stat().st_size <= 44:
+                raise PreparationError("Separation finished without a usable instrumental. No original audio was queued.")
+            await run_process([
+                *ffmpeg, "-i", str(instrumental), "-vn", "-c:a", "libopus",
+                "-ar", "48000", "-ac", "2", "-b:a", "128k", "-frame_duration", "20", str(audio_path),
+            ], root, "ffmpeg")
+        return Instrumental(info, temporary, audio_path)
     except BaseException:
-        # Reap the lookup too, including repeated cancellation, before the caller removes root.
-        lyrics_task.cancel()
-        cleanup = asyncio.gather(lyrics_task, return_exceptions=True)
-        while not cleanup.done():
-            try:
-                await asyncio.shield(cleanup)
-            except asyncio.CancelledError:
-                continue
-        cleanup.result()
+        temporary.cleanup()
         raise
 
 
 class KaraokeSession(LyricsSession):
     """Prepared instrumental resources, with the shared optional lyrics display."""
 
-    def __init__(self, audio_path, temporary, interaction, title, lyrics):
-        super().__init__(interaction.client, interaction.channel, title, lyrics, enabled=True)
-        self.audio_path = audio_path
-        self.temporary = temporary
+    def __init__(self, instrumental: Instrumental | None, interaction, title: str, info: dict):
+        super().__init__(interaction.client, interaction.channel, title, info=info, enabled=True)
+        self.instrumental = instrumental
+        self.enqueued = False
 
-    async def finish(self, reason: str = "Finished") -> None:
+    @property
+    def audio_path(self) -> str | None:
+        return self.instrumental.audio_path if self.instrumental else None
+
+    def release_audio(self) -> None:
         try:
-            await super().finish(reason)
+            super().release_audio()
         finally:
-            # FFmpeg holds the WAV open on Windows.
-            try:
-                if self.source:
-                    self.source.cleanup()
-            finally:
-                self.temporary.cleanup()
+            if self.instrumental:
+                # FFmpeg holds the file open on Windows until source cleanup.
+                self.instrumental.release()
+                self.instrumental = None
 
 
 class PreparationProgress:
@@ -241,6 +290,24 @@ class Karaoke(commands.Cog):
         self.bot = bot
         self.preparations: dict[int, asyncio.Task] = {}
         self.heavy_jobs = asyncio.Semaphore(1)
+        cache_mb = int(os.getenv("KARAOKE_CACHE_MB") or "256")
+        if cache_mb < 0:
+            raise ValueError("KARAOKE_CACHE_MB must be a non-negative integer.")
+        self.cache = InstrumentalCache(cache_mb * 1024 * 1024)
+
+    async def local_instrumental(self, query: str, progress: PreparationProgress) -> Instrumental:
+        cached = self.cache.acquire(query)
+        if cached is not None:
+            return cached
+        await progress.update("No matching YouTube karaoke track found. Waiting to remove vocals...")
+        async with self.heavy_jobs:
+            cached = self.cache.acquire(query)
+            if cached is not None:
+                return cached
+            await progress.update("Removing vocals from the original track. This may take a few minutes.")
+            item = await prepare_audio(query)
+            self.cache.remember(item)
+            return item
 
     @app_commands.command(name="karaoke", description="Play a song without vocals, with lyrics")
     @app_commands.describe(query="Song link or search words (one song, not a playlist)")
@@ -279,31 +346,30 @@ class Karaoke(commands.Cog):
         if guild.id in self.preparations:
             return await music.fail(interaction, "Already preparing karaoke. Please wait.")
         self.preparations[guild.id] = task
-        temporary = None
+        instrumental = None
         session = None
         accepted = False
         progress = PreparationProgress(interaction)
         try:
-            await progress.update(
-                "Waiting to prepare karaoke. This may take a few minutes."
-            )
-            async with self.heavy_jobs:
-                if not self.bot.features.enabled(guild.id, "karaoke"):
-                    raise PreparationError("Karaoke was disabled before preparation could start.")
-                temporary = tempfile.TemporaryDirectory(prefix="discord-karaoke-")
-                await progress.update("Preparing the instrumental and lyrics...")
-                info, audio_path, lyrics = await prepare_audio(query, Path(temporary.name))
+            original, info = await music.lookup_media(discover_karaoke, query)
+            if not self.bot.features.enabled(guild.id, "karaoke"):
+                raise PreparationError("Karaoke was disabled while this track was being prepared.")
+            if info is None:
+                source = original.get("webpage_url") if original else None
+                instrumental = await self.local_instrumental(source or query, progress)
+                info = instrumental.info
             if not self.bot.features.enabled(guild.id, "karaoke"):
                 raise PreparationError("Karaoke was disabled while this track was being prepared.")
             title = str(info.get("title") or "Karaoke")
-            session = KaraokeSession(audio_path, temporary, interaction, title, lyrics)
-            temporary = None  # From this point only the session owns the directory.
+            stream_url = info.pop("url", None)
+            session = KaraokeSession(instrumental, interaction, title, info)
+            instrumental = None  # The session now owns the cache lease, if any.
             await session.publish()
             track = Track(
-                title=title, webpage_url=str(info["webpage_url"]), duration=info.get("duration"),
+                title=title, webpage_url=info["webpage_url"], duration=info.get("duration"),
                 requester=interaction.user.mention, karaoke=session, lyrics=session,
             )
-            accepted = bool(await music.enqueue_prepared(interaction, track))
+            accepted = await music.enqueue_prepared(interaction, track, stream_url)
         except asyncio.CancelledError:
             # Each subprocess has been killed/reaped by run_process before reaching this cleanup.
             try:
@@ -326,12 +392,17 @@ class Karaoke(commands.Cog):
             if self.preparations.get(guild.id) is task:
                 self.preparations.pop(guild.id, None)
             try:
-                if session is not None and not accepted:
+                if session is not None and not session.enqueued:
                     await session.finish("Not queued")
             finally:
-                if temporary is not None:
-                    temporary.cleanup()
+                if instrumental is not None:
+                    instrumental.release()
                 await progress.finish(accepted)
+                if accepted and progress.message is None:
+                    try:
+                        await interaction.delete_original_response()
+                    except discord.HTTPException:
+                        pass
 
     async def on_feature_toggle(self, guild: discord.Guild, feature: str, enabled: bool) -> None:
         if feature == "karaoke" and not enabled:
@@ -345,6 +416,7 @@ class Karaoke(commands.Cog):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        self.cache.clear()
 
 
 async def setup(bot: commands.Bot) -> None:

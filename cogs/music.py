@@ -37,7 +37,7 @@ YDL_OPTS = {
 }
 FFMPEG_OPTS = {
     "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
-    "options": "-vn",
+    "options": "-vn -frame_duration 20 -page_duration 100000",
 }
 
 
@@ -59,20 +59,25 @@ def fmt_duration(seconds: int | None) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
-def extract_info(query: str) -> dict:
-    """Blocking: look up a URL or search term, return the first result's info."""
+def single_video_url(query: str) -> str:
     parsed = urlparse(query)
     if "list=" in parsed.query:
         # yt-dlp otherwise treats a watch link with a list as a tab, not a video.
         params = [(key, value) for key, value in parse_qsl(parsed.query, keep_blank_values=True) if key != "list"]
         single_video = parsed._replace(query=urlencode(params)).geturl()
         if YoutubeIE.suitable(single_video):
-            query = single_video
-    opts = YDL_OPTS
-    if not parsed.scheme or YoutubeIE.suitable(query) or YoutubeSearchIE.suitable(query):
+            return single_video
+    return query
+
+
+def extract_info(query: str, *, lookup_opts: dict = YDL_OPTS) -> dict:
+    """Blocking: look up a URL or search term, return the first result's info."""
+    query = single_video_url(query)
+    opts = lookup_opts
+    if not urlparse(query).scheme or YoutubeIE.suitable(query) or YoutubeSearchIE.suitable(query):
         # YouTube can return direct audio URLs that reject playback. Prefer HLS.
         opts = {
-            **YDL_OPTS,
+            **lookup_opts,
             "format": "bestaudio[protocol^=m3u8]/best[protocol^=m3u8]/bestaudio/best",
             "extractor_args": {"youtube": {"player_client": ["web_embedded", "default"]}},
         }
@@ -137,6 +142,7 @@ class Music(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.states: dict[int, GuildState] = {}
+        self.media_jobs = asyncio.Semaphore(4)
         self.join_sound_file = Path(os.getenv("JOIN_SOUND_FILE") or "join.mp3")
         self.voice_locks: dict[int, asyncio.Lock] = {}
         self.play_locks: dict[int, asyncio.Lock] = {}
@@ -295,7 +301,27 @@ class Music(commands.Cog):
             log.warning("Couldn't refresh playback panel: %s", error)
 
     def state(self, guild: discord.Guild) -> GuildState:
-        return self.states.setdefault(guild.id, GuildState())
+        state = self.states.get(guild.id)
+        if state is None:
+            state = self.states[guild.id] = GuildState()
+        return state
+
+    async def lookup_media(self, function, *args):
+        await self.media_jobs.acquire()
+        try:
+            worker = asyncio.get_running_loop().run_in_executor(None, function, *args)
+        except BaseException:
+            self.media_jobs.release()
+            raise
+
+        def release(result):
+            self.media_jobs.release()
+            if not result.cancelled():
+                result.exception()
+
+        # Cancelling a request doesn't stop its thread. Keep the slot until the lookup exits.
+        worker.add_done_callback(release)
+        return await asyncio.shield(worker)
 
     @asynccontextmanager
     async def preparing_track(self, guild: discord.Guild):
@@ -424,16 +450,22 @@ class Music(commands.Cog):
                     continue
                 source = None
                 try:
-                    stream_url = (
-                        track.karaoke.audio_path if track.karaoke else
-                        prepared_stream if prepared_stream is not None else
-                        await asyncio.to_thread(resolve_stream, track.webpage_url)
-                    )
+                    local_audio = track.karaoke.audio_path if track.karaoke else None
+                    stream_url = local_audio or prepared_stream
+                    if stream_url is None:
+                        stream_url = await self.lookup_media(resolve_stream, track.webpage_url)
                     # A leave or feature toggle may have happened during extraction.
                     if self.states.get(guild.id) is not state or state.current is not track:
                         return
-                    options = {"options": "-vn"} if track.karaoke else FFMPEG_OPTS
-                    source = discord.FFmpegPCMAudio(stream_url, **options)
+                    if not self.bot.features.enabled(guild.id, feature):
+                        state.loop = False
+                        continue
+                    if local_audio:
+                        source = discord.FFmpegOpusAudio(
+                            stream_url, codec="copy", options="-vn -page_duration 100000",
+                        )
+                    else:
+                        source = discord.FFmpegOpusAudio(stream_url, **FFMPEG_OPTS)
                     if track.lyrics is None:
                         track.lyrics = LyricsSession(
                             self.bot, state.text_channel, track.title,
@@ -456,7 +488,7 @@ class Music(commands.Cog):
                     state.loop = False
                     header += f"Couldn't play **{track.title}**, skipping.\n"
                     continue
-                await track.lyrics.start()
+                track.lyrics.start()
                 await self.announce(state, header.rstrip(), first, fresh=track is not previous)
                 return
 
@@ -511,7 +543,9 @@ class Music(commands.Cog):
             await self.play_next(guild, completed=current)
         await self.refresh_panel(guild, state)
 
-    async def enqueue_prepared(self, interaction: discord.Interaction, track: Track) -> bool:
+    async def enqueue_prepared(
+        self, interaction: discord.Interaction, track: Track, stream_url: str | None = None,
+    ) -> bool:
         if not await self.control_guard(interaction, feature="karaoke", allow_disconnected=True):
             return False
         voice = interaction.user.voice
@@ -532,10 +566,14 @@ class Music(commands.Cog):
         state.text_channel = interaction.channel
         vc = interaction.guild.voice_client
         state.queue.append(track)
+        if track.karaoke:
+            track.karaoke.enqueued = True
         if vc.is_playing() or vc.is_paused():
             await self.refresh_panel(interaction.guild, state)
         else:
-            await self.play_next(interaction.guild, first)
+            await self.play_next(
+                interaction.guild, first, ready_stream=(track, stream_url) if stream_url else None,
+            )
         return True
 
     async def play_join_sound(self, vc: discord.VoiceClient):
@@ -671,7 +709,7 @@ class Music(commands.Cog):
             return await self.enqueue_playlist(interaction, query)
         voice_result, info = await asyncio.gather(
             self.join_voice(interaction.guild, interaction.user.voice.channel),
-            asyncio.to_thread(extract_info, query),
+            self.lookup_media(extract_info, query),
             return_exceptions=True,
         )
         if isinstance(voice_result, BaseException):
@@ -729,7 +767,7 @@ class Music(commands.Cog):
 
     async def enqueue_playlist(self, interaction: discord.Interaction, url: str):
         try:
-            title, entries = await asyncio.to_thread(extract_playlist, url)
+            title, entries = await self.lookup_media(extract_playlist, url)
         except Exception as e:
             log.warning("Playlist lookup failed for %r: %s", url, e)
             return await self.fail(interaction, "Couldn't read that playlist. Is it a public playlist link?")
@@ -902,7 +940,10 @@ class Music(commands.Cog):
                 await self.refresh_panel(member.guild, state)
             return
         vc = member.guild.voice_client
-        if vc is None or vc.channel is None:
+        if vc is None or vc.channel is None or before.channel == after.channel:
+            return
+        bot_moved = self.bot.user and member.id == self.bot.user.id and after.channel == vc.channel
+        if not bot_moved and (member.bot or before.channel != vc.channel):
             return
         if not any(not m.bot for m in vc.channel.members):
             await self.disconnect(member.guild, "Everyone left")

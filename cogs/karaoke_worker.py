@@ -49,6 +49,7 @@ def separate_mdx(output: Path, source: Path, device: str) -> None:
         model_file_dir=model_directory,
         output_dir=str(output),
         output_format="WAV",
+        output_single_stem="Instrumental",
         use_soundfile=True,
         use_autocast=device == "cuda",
         mdx_params={
@@ -84,6 +85,16 @@ def main() -> None:
     if requested not in {"auto", "cpu", "cuda"}:
         raise SystemExit("KARAOKE_DEVICE must be auto, cpu, or cuda. Vulkan is not supported; use compatible CUDA/ROCm PyTorch for GPU inference.")
     import torch
+
+    default_threads = min(4, max(1, (os.cpu_count() or 2) // 2))
+    try:
+        threads = int(os.getenv("KARAOKE_CPU_THREADS") or default_threads)
+        if threads < 1:
+            raise ValueError
+    except ValueError:
+        raise SystemExit("KARAOKE_CPU_THREADS must be a positive integer.") from None
+    torch.set_num_threads(threads)
+    torch.set_num_interop_threads(1)
 
     available = torch.cuda.is_available()
     if requested == "cuda" and not available:

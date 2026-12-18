@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="What VC Status Changer processes, what it stores, and how to request deletion.">
+  <meta name="referrer" content="no-referrer">
+  <meta name="theme-color" content="#1e1f22">
+  <title>Privacy Policy | VC Status Changer</title>
+  <link rel="stylesheet" href="policies.css">
+</head>
+<body>
+  <main class="shell">
+    <header class="site-header">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">VC</span>
+        <span>VC Status Changer</span>
+      </div>
+      <nav aria-label="Bot policies">
+        <a href="terms.html">Terms</a>
+        <a href="privacy.html" aria-current="page">Privacy</a>
+      </nav>
+    </header>
+
+    <article class="document" aria-labelledby="document-title">
+      <header class="document-header">
+        <h1 id="document-title">Privacy Policy</h1>
+        <p class="date">Effective <time datetime="2026-12-14">December 14, 2026</time></p>
+        <p>This policy covers the VC Status Changer Discord bot operated by ItsMoakey and these policy pages. It explains what the bot gets from Discord, what it saves, and how to request access, correction, or deletion.</p>
+      </header>
+
+      <section>
+        <h2>What the bot processes</h2>
+        <ul>
+          <li><strong>Voice statuses:</strong> The bot uses Discord member IDs, voice channel membership, and emoji assignments to update channel statuses. It does not record conversations or capture microphone audio.</li>
+          <li><strong>Instagram embeds:</strong> When this feature is enabled, the bot scans messages from people in server channels it can access for supported Instagram links. It doesn’t keep a chat archive. If it finds a link, it posts a rewritten preview URL in the same channel through a Discord webhook. Wrap a link in <code>&lt;…&gt;</code> to skip embedding it.</li>
+          <li><strong>Music and karaoke:</strong> The bot uses the search terms or URLs you submit to find and play media. It uses Discord display names or mentions to identify requesters and may show them in Discord playback messages. Karaoke downloads and processes the requested track to prepare an instrumental, not audio from your voice channel.</li>
+        </ul>
+      </section>
+
+      <section>
+        <h2>What is saved and for how long</h2>
+        <p>The bot saves Discord user IDs with their assigned emojis, server IDs with feature preferences, and server, channel, and message IDs for playback controls. These settings and references can persist across restarts. They don’t expire automatically, and removing the bot does not by itself delete them.</p>
+        <p>Playback queues are held in memory and reset when the bot restarts. Karaoke media is stored in temporary files and normally removed when playback or preparation ends. Diagnostic logs can contain channel names or IDs, media URLs, search terms, and error details. Log retention depends on the host’s logging setup.</p>
+      </section>
+
+      <section>
+        <h2>What goes to other services</h2>
+        <p>The bot reads and writes data through Discord, and its statuses, preview messages, playback messages, and lyrics may be visible to people with access to the relevant channel. Discord handles those messages and identifiers under its <a href="https://discord.com/privacy">Privacy Policy</a>.</p>
+        <p>For Instagram previews, Discord can fetch the rewritten URL from the configured embed provider, which receives the Instagram post link information needed to render it. For music and karaoke, media providers such as YouTube or SoundCloud receive the search terms or media URLs needed to find and play the track. Track details such as title and artist are sent to <a href="https://lrclib.net/">LRCLIB</a> for lyric lookups. These services handle the requests under their own policies.</p>
+        <p>These policy pages don’t set cookies or include analytics scripts. The web server may log requests, including IP addresses, requested paths, and browser information, for routine operation and troubleshooting.</p>
+      </section>
+
+      <section>
+        <h2>Your choices and data requests</h2>
+        <p>Use <code>/vcadd</code> to change your saved emoji or <code>/vcdelete</code> to remove it. Server managers can disable features with <code>/toggle</code> to stop future processing for those features. Disabling a feature doesn’t remove existing Discord posts or all saved data.</p>
+        <p>To ask about, access, correct, or delete data the bot holds about you, email <a href="mailto:me@itsmoakey.net">me@itsmoakey.net</a>. Include your Discord user ID and, if the request is about a specific server, its server ID. ItsMoakey may need to verify your identity or authority before acting on the request. For data held separately by Discord or another service, contact that service directly.</p>
+      </section>
+
+      <section>
+        <h2>Changes to this policy</h2>
+        <p>If the policy changes, the updated version and effective date will be posted here. See the <a href="terms.html">Terms of Service</a> for the rules for using the bot.</p>
+      </section>
+    </article>
+    <footer>Operated by <a href="https://itsmoakey.net/">ItsMoakey</a>. Not affiliated with Discord.</footer>
+  </main>
+</body>
+</html>
