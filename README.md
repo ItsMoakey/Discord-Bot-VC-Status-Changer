@@ -44,7 +44,7 @@ Plays audio from YouTube, SoundCloud and other sites supported by yt-dlp, with a
 | Command | What it does |
 |---|---|
 | `/play <url or search>` | Play or queue a song. A playlist link (YouTube `/playlist?list=...`, SoundCloud sets) queues the first 50 songs; a video link with `&list=` on it plays just that video |
-| `/karaoke <url or search>` | Stream a matching YouTube karaoke track or remove vocals locally, then queue it with synced or paginated lyrics |
+| `/karaoke <url or search>` | Remove vocals from the selected song and queue it with synced or paginated lyrics |
 | `/controls` | Post a playback panel with Play, Karaoke, Queue, Pause/Resume, Skip, Loop, Shuffle, Lyrics, Leave, and Bring controls here |
 | `/move <position> [to]` | Move a song already in the queue to position 1 (next up), or to `to` |
 | `/pause` / `/resume` | Pause or resume |
@@ -61,9 +61,9 @@ Plays audio from YouTube, SoundCloud and other sites supported by yt-dlp, with a
 - The canonical panel's channel/message IDs are saved in `playback_panels.json` (override with `PLAYBACK_PANEL_FILE`) so the bot can remove the previous panel when it posts controls after a restart. This contains no webhook credentials; queues themselves still reset on restart.
 - **Bring controls here** (on playback and active lyrics messages) posts fresh controls at the bottom of chat, then deletes the previous controls. It also removes an old panel used after a restart; lyric messages themselves are not deleted. If posting fails, the old controls remain available. `/controls` does the same without needing to scroll to a button.
 - Install [FFmpeg](https://ffmpeg.org/) with `libopus` and keep yt-dlp updated (`pip install -U yt-dlp`), since YouTube changes often.
-- Normal `/play` streams audio directly; it does not run vocal separation or wait for the full track to download. Media lookup runs alongside voice connection/arrival playback, and immediate playback reuses that lookup's stream URL. Queued and looped songs resolve a fresh URL when they actually start. Network extraction, Discord voice negotiation, and the optional arrival clip can still add startup time.
+- `/play` streams audio directly. The first lookup runs alongside voice connection and the optional arrival clip. Queued requests show the submitted link or search words until their turn, when the bot looks up the song. If a YouTube format won't start, the bot tries another direct format. If none play, it reports the failure and moves on. This doesn't prevent a stream from dropping mid-song.
 - **Lyrics** on the playback webhook toggles lyrics for the current song independently of vocal removal. Each normal `/play` song starts with lyrics **off**; each karaoke song starts with lyrics **on**. Turning lyrics on for normal music looks them up without downloading or separating audio, and live lyrics use the song's current playback position. Turning them off stops display updates without stopping audio; turning them back on reuses the lyrics webhook message. The **Full lyrics / Live lyrics** toggle and page buttons remain on that message.
-- The bot leaves on its own when everyone else leaves the voice channel, and a few seconds after the music ends (`IDLE_LEAVE_SECONDS` in `cogs/music.py`). Pending song/playlist lookups and karaoke preparation do not count as idle time. Once the last pending request fails or is cancelled, a fresh idle countdown starts if nothing is playing or queued. Queues are in memory and reset on restart.
+- The bot leaves when everyone else leaves the channel or a few seconds after the music ends (`IDLE_LEAVE_SECONDS` in `cogs/player.py`). Pending requests keep it connected. Queues are in memory and reset on restart.
 
 #### Join sound
 
@@ -77,9 +77,9 @@ The clip requires FFmpeg, **Connect**, and **Speak**—no Soundboard permission 
 
 ### Karaoke
 
-`/karaoke <url or search>` handles one song at a time. It first looks for a playable YouTube result labeled karaoke, instrumental, or backing track with a matching title and, when known, a similar duration. You can also paste a YouTube karaoke link directly. Matching uses video metadata, so some valid versions may be missed and labels don't guarantee the absence of vocals. Live streams, upcoming media, and playlists aren't supported; a video link with a playlist parameter still selects just that video.
+`/karaoke <url or search>` selects the song and audio source the same way as `/play`. Instead of playing that source directly, it decodes it for vocal removal. Live streams, upcoming media, and playlists aren't supported; a video link with a playlist parameter still selects just that video.
 
-If no match is found, the bot reuses a previously separated track if available. Otherwise it downloads the original and removes vocals with **`mdx`** (default, `UVR-MDX-NET-Inst_Main.onnx`) or **`demucs`** (`htdemucs`), as selected by `KARAOKE_BACKEND`. Both paths use the same queue and playback controls. YouTube matches don't need either model installed. Only use audio you have permission to download and process.
+The bot reuses a cached instrumental when available. Otherwise it removes vocals with **`mdx`** (default, `UVR-MDX-NET-Inst_Main.onnx`) or **`demucs`** (`htdemucs`), as selected by `KARAOKE_BACKEND`. Only use audio you have permission to download and process.
 
 MDX is recommended when preparation speed matters. Demucs is not obsolete: it can separate some songs more cleanly, so both setups remain supported. Neither engine guarantees artifact-free audio.
 

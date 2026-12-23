@@ -1,7 +1,7 @@
 discord.py[voice]==2.7.1
 # Keep the verified DAVE encryption backend paired with discord.py.
 davey==0.1.0
-yt-dlp[default]
+yt-dlp[default]>=2026.12.12
 python-dotenv
 PyNaCl
 aiohttp>=3.9
