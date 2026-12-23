@@ -7,7 +7,7 @@ Users can set their own emoji with the `/vcadd` command, and optionally specify 
 
 - The bot needs the "Manage Channels" permission to update voice channel statuses, and users need that permission to set emojis for others or to manually refresh statuses.
 - Other commands: `/vcdelete`, `/vclist`, `/vcstatus <channel>` (manual refresh), `/vctoggle` (pause/resume updates for the VC you're in).
-- Assignments are stored in `vc_emojis.json` in the folder you run the bot from. Set `VC_EMOJI_FILE` to change that.
+- Emoji edits and `/vctoggle` pauses apply only in this server and survive restarts. Both are stored in `vc_emojis.json` (override with `VC_EMOJI_FILE`). Assignments from older flat files remain read-only defaults. Changing or removing one in a server won't affect other servers.
 
 ### Feature toggles
 
@@ -48,7 +48,7 @@ Plays audio from YouTube, SoundCloud and other sites supported by yt-dlp, with a
 | `/controls` | Post a playback panel with Play, Karaoke, Queue, Pause/Resume, Skip, Loop, Shuffle, Lyrics, Leave, and Bring controls here |
 | `/move <position> [to]` | Move a song already in the queue to position 1 (next up), or to `to` |
 | `/pause` / `/resume` | Pause or resume |
-| `/skip` | Skip the current song |
+| `/skip` | Skip a playing or loading song. If nothing else is playing, cancel pending karaoke. |
 | `/leave` | End playback, clear the queue, and disconnect |
 | `/queue` | Show the queue |
 | `/nowplaying` | Show the current song |
@@ -61,7 +61,9 @@ Plays audio from YouTube, SoundCloud and other sites supported by yt-dlp, with a
 - The canonical panel's channel/message IDs are saved in `playback_panels.json` (override with `PLAYBACK_PANEL_FILE`) so the bot can remove the previous panel when it posts controls after a restart. This contains no webhook credentials; queues themselves still reset on restart.
 - **Bring controls here** (on playback and active lyrics messages) posts fresh controls at the bottom of chat, then deletes the previous controls. It also removes an old panel used after a restart; lyric messages themselves are not deleted. If posting fails, the old controls remain available. `/controls` does the same without needing to scroll to a button.
 - Install [FFmpeg](https://ffmpeg.org/) with `libopus` and keep yt-dlp updated (`pip install -U yt-dlp`), since YouTube changes often.
-- `/play` streams audio directly. The first lookup runs alongside voice connection and the optional arrival clip. Queued requests show the submitted link or search words until their turn, when the bot looks up the song. If a YouTube format won't start, the bot tries another direct format. If none play, it reports the failure and moves on. This doesn't prevent a stream from dropping mid-song.
+- `/play` streams audio directly. The first lookup runs alongside voice connection and the optional arrival clip. Queued requests show the submitted link or search words until their turn. The bot tries alternate direct YouTube formats within a shared startup budget (`PLAYBACK_START_TIMEOUT`, default 20 seconds). If a stream errors or ends more than two seconds early, the bot tries once to reopen it at the last played position. Some sources don't support seeking. An unexpected end without an error can't be detected if the duration is unknown.
+- Each server can queue up to `MAX_QUEUE_SIZE` waiting songs (default 100). Playlists that don't fit are rejected as a whole. `/play` and `/karaoke` share a per-member cooldown in each server (`REQUEST_COOLDOWN`, default 3 seconds, `0` disables it). Playback controls aren't rate limited by this setting.
+- Use search words or public HTTP(S) links without credentials. Local paths, private addresses and other protocols are rejected. Also restrict outbound traffic at the host level as described under Setup.
 - **Lyrics** on the playback webhook toggles lyrics for the current song independently of vocal removal. Each normal `/play` song starts with lyrics **off**; each karaoke song starts with lyrics **on**. Turning lyrics on for normal music looks them up without downloading or separating audio, and live lyrics use the song's current playback position. Turning them off stops display updates without stopping audio; turning them back on reuses the lyrics webhook message. The **Full lyrics / Live lyrics** toggle and page buttons remain on that message.
 - The bot leaves when everyone else leaves the channel or a few seconds after the music ends (`IDLE_LEAVE_SECONDS` in `cogs/player.py`). Pending requests keep it connected. Queues are in memory and reset on restart.
 
@@ -99,7 +101,7 @@ Set these in `.env` (or the service/container environment) and restart the bot. 
 - If usable synchronization is unavailable, normal lyrics are shown with **Previous** and **Next** page buttons. A different-duration recording may supply plain lyrics, but not its timestamps. Synced songs also have a **Full lyrics** browsing button. These are shared controls: changing the page changes it for everyone.
 - If no matching lyrics are found or the lyrics service is unavailable, audio still plays with an explanatory message. Vocal-separation failure never falls back to the original vocal audio.
 - Discord cannot force clients to scroll. Lyrics advance inside one durable webhook message instead, without a 15-minute handoff. Finished sessions disable their lyric controls.
-- Separation can take several minutes on CPU. The first run downloads model weights and needs internet access, disk space, and RAM. One separation runs at a time across the bot, with at most one pending karaoke request per server. YouTube streams and cache hits don't wait for separation. `KARAOKE_CPU_THREADS` caps PyTorch CPU threads per job; by default the worker uses half the available cores, up to four.
+- Separation can take several minutes on CPU. The first run downloads model weights and needs internet access, disk space, and RAM. `KARAOKE_MAX_SECONDS` (default 600) limits both reported and decoded duration. Overlong songs are rejected, not trimmed. Each server can have one pending request. Up to `KARAOKE_CONCURRENCY` jobs (default 2) run across servers, and simultaneous requests for the same song share work. Set this to `1` if two models won't fit in RAM or GPU memory. `KARAOKE_CPU_THREADS` caps PyTorch CPU threads per job; by default each worker uses half the available cores, up to four.
 - Separated tracks are stored as Opus so repeats and loops don't re-encode them. `KARAOKE_CACHE_MB` sets the temporary reuse limit in MiB (default `256`; `0` disables reuse). Older cached tracks are evicted first; queued and playing tracks keep their files until finished. The cache resets on restart, but model weights remain cached.
 
 #### Setup 1: MDX (recommended default)
@@ -195,6 +197,12 @@ GPU availability does not guarantee every model operation is supported. Test a s
 
 The Discord voice dependencies are pinned as a tested pair (`discord.py 2.7.1` and `davey 0.1.0`). With `davey 0.2.0`, live testing found that DAVE negotiation never became ready and playback was silent despite valid PCM and outgoing UDP packets. Keep the pair pinned when reinstalling.
 
+Use Python 3.11 or later. Run the bot as a dedicated, non-root user with read-only access to the code and dependencies. Keep settings, model caches and temporary audio in writable locations. On GPU hosts, grant the service access to the required device groups.
+
+Apply an outbound firewall to the service user, including its subprocesses. Block loopback, host addresses, private networks, link-local and reserved ranges for IPv4 and IPv6. Allow DNS only to your resolver on port 53 if needed. This is required because FFmpeg follows redirects, resolves names and fetches playlist segments independently of the Python URL checks.
+
+Logs include startup times, failures, resume positions and karaoke wait and preparation times. Every five minutes the bot logs voice connections, queued tracks, pending requests, cached webhook count, CPU time and, on Linux, peak process memory. On systemd, use CPU and memory accounting to include active worker processes.
+
 1. In the Developer Portal, enable the **Server Members Intent** and **Message Content Intent**.
 2. Invite the bot with the `bot` and `applications.commands` scopes and the permissions above (View Channels, Send Messages, Embed Links, Manage Webhooks, Manage Messages, Manage Channels, Connect, Speak).
 3. Install and run:
@@ -216,7 +224,11 @@ vc_status_bot.py        entry point, loads the cogs
 cogs/vc_status.py       VC emoji statuses
 cogs/features.py        saved server feature switches and slash-command gates
 cogs/instagram_embed.py Instagram link embeds
-cogs/music.py           music player
+cogs/music.py           music commands and resource reporting
+cogs/player.py          voice connections, queue advancement and recovery
+cogs/audio.py           shared media lookup and FFmpeg startup
+cogs/media_safety.py    public media URL checks and yt-dlp transport
+cogs/storage.py         atomic JSON persistence
 cogs/music_controls.py  persistent playback buttons and song input forms
 cogs/messages.py        reusable public webhook delivery
 cogs/lyrics.py          shared lyrics lookup, PCM clock, and webhook display

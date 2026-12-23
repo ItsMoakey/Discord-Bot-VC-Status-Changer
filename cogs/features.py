@@ -1,13 +1,13 @@
 import asyncio
-import json
 import logging
 import os
-import tempfile
 from pathlib import Path
 
 import discord
 from discord import app_commands
 from discord.ext import commands
+
+from cogs import storage
 
 log = logging.getLogger("features")
 
@@ -23,78 +23,54 @@ FEATURE_LABELS = {
 class FeatureStore:
     """Per-guild switches, persisted before a new value becomes visible."""
 
-    def __init__(self):
-        self.path = Path(os.getenv("FEATURE_SETTINGS_FILE") or "feature_settings.json")
-        self._settings: dict[str, dict[str, bool]] = {}
-        if self.path.exists():
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict):
-                raise ValueError("Feature settings must be a JSON object")
+    def __init__(self, path: Path, settings: dict[str, dict[str, bool]]):
+        self.path = path
+        self._settings = settings
+        self._lock = asyncio.Lock()
+
+    @classmethod
+    async def load(cls):
+        path = Path(os.getenv("FEATURE_SETTINGS_FILE") or "feature_settings.json")
+        raw = await storage.read_json(path)
+        if raw is not None:
             for guild_id, settings in raw.items():
                 if not guild_id.isdecimal() or not isinstance(settings, dict):
                     raise ValueError("Invalid guild feature settings")
                 if any(key not in FEATURE_LABELS or not isinstance(value, bool)
                        for key, value in settings.items()):
                     raise ValueError("Invalid feature name or enabled value")
-            self._settings = raw
-        else:
-            legacy_path = Path(
-                os.getenv("JOIN_SOUND_SETTINGS_FILE") or "join_sound_settings.json"
-            )
-            migrated = {}
-            if legacy_path.exists():
-                raw = json.loads(legacy_path.read_text(encoding="utf-8"))
-                if not isinstance(raw, dict) or any(
-                    not guild_id.isdecimal() or not isinstance(enabled, bool)
-                    for guild_id, enabled in raw.items()
-                ):
-                    raise ValueError("Invalid legacy join sound settings")
-                migrated = {
-                    guild_id: {"join_sound": enabled}
-                    for guild_id, enabled in raw.items()
-                }
-            self._save(migrated)
-            self._settings = migrated
+            return cls(path, raw)
+
+        legacy_path = Path(os.getenv("JOIN_SOUND_SETTINGS_FILE") or "join_sound_settings.json")
+        legacy = await storage.read_json(legacy_path) or {}
+        if any(not guild_id.isdecimal() or not isinstance(enabled, bool)
+               for guild_id, enabled in legacy.items()):
+            raise ValueError("Invalid legacy join sound settings")
+        migrated = {guild_id: {"join_sound": enabled} for guild_id, enabled in legacy.items()}
+        await storage.write_json(path, migrated)
+        return cls(path, migrated)
 
     def enabled(self, guild_id: int, feature: str) -> bool:
         if feature not in FEATURE_LABELS:
             raise ValueError(f"Unknown feature: {feature}")
         return self._settings.get(str(guild_id), {}).get(feature, True)
 
-    def set_enabled(self, guild_id: int, feature: str, enabled: bool) -> None:
+    async def set_enabled(self, guild_id: int, feature: str, enabled: bool | None) -> bool:
         if feature not in FEATURE_LABELS:
             raise ValueError(f"Unknown feature: {feature}")
-        if not isinstance(enabled, bool):
+        if enabled is not None and not isinstance(enabled, bool):
             raise ValueError("Feature enabled value must be a boolean")
         guild_key = str(guild_id)
-        settings = {
-            **self._settings,
-            guild_key: {**self._settings.get(guild_key, {}), feature: enabled},
-        }
-        self._save(settings)
-        self._settings = settings
-
-    def _save(self, settings: dict[str, dict[str, bool]]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=self.path.parent,
-                prefix=f".{self.path.name}.", suffix=".tmp", delete=False,
-            ) as stream:
-                temporary = stream.name
-                json.dump(settings, stream, indent=2)
-                stream.write("\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, self.path)
-            temporary = None
-        finally:
-            if temporary is not None:
-                try:
-                    os.unlink(temporary)
-                except OSError:
-                    log.warning("Could not remove temporary feature settings %s", temporary)
+        async with self._lock:
+            if enabled is None:
+                enabled = not self.enabled(guild_id, feature)
+            settings = {
+                **self._settings,
+                guild_key: {**self._settings.get(guild_key, {}), feature: enabled},
+            }
+            await storage.write_json(self.path, settings)
+            self._settings = settings
+            return enabled
 
 
 class FeatureTree(app_commands.CommandTree):
@@ -214,9 +190,8 @@ class Features(commands.Cog):
         async with lock:
             if feature not in FEATURE_LABELS:
                 return await interaction.followup.send("Unknown feature.", ephemeral=True)
-            value = not self.bot.features.enabled(guild_id, feature) if enabled is None else enabled
             try:
-                self.bot.features.set_enabled(guild_id, feature, value)
+                value = await self.bot.features.set_enabled(guild_id, feature, enabled)
             except OSError:
                 log.exception("Could not save feature settings for guild %s", guild_id)
                 return await interaction.followup.send(

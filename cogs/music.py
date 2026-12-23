@@ -2,29 +2,54 @@
 
 import asyncio
 import logging
+import os
 import random
+import sys
 from collections import deque
 from itertools import islice
 
+if sys.platform == "linux":
+    import resource
+
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
-from cogs.audio import MAX_PLAYLIST, UNAVAILABLE_TITLES, extract_info, extract_playlist, is_playlist_url
+from cogs.audio import MAX_PLAYLIST, UNAVAILABLE_TITLES, extract_info, extract_playlist, is_playlist_url, validate_query
 from cogs.messages import PublicMessageError
 from cogs.music_controls import PlaybackInput, fmt_duration
-from cogs.player import Player, Track
+from cogs.player import STARTUP_SECONDS, Player, Skipped, Track
 
 log = logging.getLogger("musicbot")
+MAX_QUEUE_SIZE = max(1, int(os.getenv("MAX_QUEUE_SIZE") or 100))
+REQUEST_COOLDOWN = max(0, int(os.getenv("REQUEST_COOLDOWN") or 3))
 
 
 class Music(Player, commands.Cog):
     async def cog_load(self):
+        await self.panels.load()
         self.bot.add_view(self.panels.playback_view)
+        self.maintenance.start()
+
+    async def admit_request(self, interaction):
+        guild = interaction.guild
+        state = self.states.get(guild.id)
+        if state and len(state.queue) + state.pending_requests >= MAX_QUEUE_SIZE:
+            await self.fail(interaction, f"The queue is full ({MAX_QUEUE_SIZE} songs). Try again later.")
+            return False
+        if REQUEST_COOLDOWN:
+            key = guild.id, interaction.user.id
+            if key in self.cooldowns:
+                await self.fail(interaction, f"Wait {REQUEST_COOLDOWN} seconds between song requests.")
+                return False
+            self.cooldowns[key] = asyncio.get_running_loop().call_later(
+                REQUEST_COOLDOWN, self.cooldowns.pop, key, None
+            )
+        return True
 
     async def control_guard(
         self, interaction: discord.Interaction, *, feature: str | None = None,
-        mutation: bool = True, allow_disconnected: bool = False,
+        mutation: bool = True, allow_disconnected: bool = False, skipping: bool = False,
     ) -> bool:
         guild = interaction.guild
         if guild is None:
@@ -45,8 +70,13 @@ class Music(Player, commands.Cog):
             await self.fail(interaction, "Join my voice channel before changing playback.")
             return False
         if vc is None:
+            state = self.states.get(guild.id)
             if allow_disconnected:
                 return True
+            if skipping and state:
+                channel = state.joining or (state.karaoke_request and state.karaoke_request[0])
+                if channel == voice.channel:
+                    return True
             await self.fail(interaction, "I'm not in a voice channel. Use Play or Karaoke to start.")
             return False
         if vc.channel != voice.channel:
@@ -64,7 +94,7 @@ class Music(Player, commands.Cog):
             if await self.control_guard(interaction, feature=feature, allow_disconnected=True):
                 await interaction.response.send_modal(PlaybackInput(karaoke=action == "karaoke"))
             return
-        if not await self.control_guard(interaction, mutation=action not in {"queue", "controls"}):
+        if not await self.control_guard(interaction, mutation=action not in {"queue", "controls"}, skipping=action == "skip"):
             return
         await self.defer(interaction)
         if action == "lyrics":
@@ -125,7 +155,7 @@ class Music(Player, commands.Cog):
             if panel is not None:
                 state.text_channel = interaction.channel
                 state.panel = panel
-                self.panels.remember_panel(interaction.guild.id, panel)
+                await self.panels.remember_panel(interaction.guild.id, panel)
                 obsolete = {message.id: message for message in (
                     previous, source if source_is_panel else None
                 ) if message is not None and message.id != panel.id}
@@ -143,10 +173,8 @@ class Music(Player, commands.Cog):
         if not interaction.permissions.manage_channels:
             return await self.fail(interaction, "You need Manage Channels to change the join sound.")
         guild_id = interaction.guild.id
-        if enabled is None:
-            enabled = not self.bot.features.enabled(guild_id, "join_sound")
         try:
-            self.bot.features.set_enabled(guild_id, "join_sound", enabled)
+            enabled = await self.bot.features.set_enabled(guild_id, "join_sound", enabled)
         except OSError:
             log.exception("Couldn't save join sound settings")
             return await self.fail(interaction, "Couldn't save the setting; nothing changed. Check the console.")
@@ -159,39 +187,63 @@ class Music(Player, commands.Cog):
         if not await self.control_guard(interaction, feature="music", allow_disconnected=True):
             return
         await self.defer(interaction)
-        if not await self.control_guard(interaction, feature="music", allow_disconnected=True):
+        query = query.strip()
+        try:
+            validate_query(query)
+        except ValueError:
+            return await self.fail(interaction, "Enter a song name or a public HTTP or HTTPS link.")
+        if not await self.admit_request(interaction):
             return
-        async with self.preparing_track(interaction.guild):
+        state = self.state(interaction.guild)
+        async with self.preparing_track(interaction.guild), state.request_lock:
+            if self.states.get(interaction.guild.id) is not state:
+                return await self.fail(interaction, "Playback was stopped.")
+            if not await self.control_guard(interaction, feature="music", allow_disconnected=True):
+                return
             await self._enqueue_query(interaction, query)
 
     async def _enqueue_query(self, interaction: discord.Interaction, query: str):
         guild = interaction.guild
         channel = interaction.user.voice.channel
-        if is_playlist_url(query):
-            await self.join_voice(guild, channel)
-            return await self.enqueue_playlist(interaction, query)
-
         state = self.state(guild)
-        # Don't fetch expiring URLs for songs waiting behind another track.
-        if state.current or state.queue:
-            await self.join_voice(guild, channel)
+        playlist = is_playlist_url(query)
+        waiting = bool(state.current or state.queue)
+        started = asyncio.get_running_loop().time()
+        if waiting and not playlist:
+            # Don't fetch expiring URLs until the track reaches the player.
             track = Track(query, query, None, interaction.user.display_name)
             return await self.enqueue_tracks(interaction, [track], f"Queued: **{query}**")
-
-        voice_result, info = await asyncio.gather(
-            self.join_voice(guild, channel),
-            self.lookup_media(extract_info, query),
-            return_exceptions=True,
-        )
-        if isinstance(voice_result, BaseException):
-            raise voice_result
-        if isinstance(info, BaseException):
-            log.warning("Lookup failed for %r: %s", query, info)
-            return await self.fail(interaction, "Couldn't find anything for that.")
-        if not await self.control_guard(interaction, feature="music"):
-            return
-
+        try:
+            work = asyncio.gather(
+                self.join_voice(guild, channel),
+                self.lookup_media(extract_playlist if playlist else extract_info, query),
+                return_exceptions=True,
+            )
+            if waiting:
+                voice, info = await asyncio.wait_for(work, STARTUP_SECONDS)
+            else:
+                state.joining = channel
+                try:
+                    voice, info = await state.load(work, started)
+                finally:
+                    state.joining = None
+            if isinstance(voice, BaseException):
+                raise voice
+            if isinstance(info, BaseException):
+                raise info
+        except Skipped:
+            return await self.fail(interaction, "Loading stopped.")
+        except PublicMessageError:
+            raise
+        except Exception as error:
+            log.warning("Lookup failed guild=%s elapsed=%.2fs error=%s", guild.id,
+                        asyncio.get_running_loop().time() - started, type(error).__name__)
+            text = "Playback took too long to start." if isinstance(error, TimeoutError) else "Couldn't load that song or playlist."
+            return await self.fail(interaction, text)
+        if playlist:
+            return await self.enqueue_playlist(interaction, *info, started=None if waiting else started)
         track = Track(
+            requested_at=started,
             title=info.get("title", "Unknown"),
             webpage_url=info.get("webpage_url") or info.get("url"),
             duration=info.get("duration"),
@@ -213,9 +265,23 @@ class Music(Player, commands.Cog):
     ):
         if not await self.control_guard(interaction, feature="music"):
             return
+        if len(self.state(interaction.guild).queue) + len(tracks) > MAX_QUEUE_SIZE:
+            return await self.fail(interaction, f"Not enough room. The queue holds {MAX_QUEUE_SIZE} songs.")
         vc = interaction.guild.voice_client
-        loading = not (vc.is_playing() or vc.is_paused())
-        first = await self.bot.messages.reply(interaction, header + "\nLoading..." if loading else header)
+        state = self.state(interaction.guild)
+        loading = not (vc.is_playing() or vc.is_paused() or state.current)
+        reply = self.bot.messages.reply(interaction, header + "\nLoading..." if loading else header)
+        if loading:
+            started = tracks[0].requested_at or asyncio.get_running_loop().time()
+            try:
+                first = await state.load(reply, started)
+            except Skipped:
+                return await self.fail(interaction, "Loading stopped.")
+            except TimeoutError:
+                log.warning("Playback announcement timed out guild=%s", interaction.guild.id)
+                return await self.fail(interaction, "Playback took too long to start.")
+        else:
+            first = await reply
         if first is None:
             return
         if not await self.control_guard(interaction, feature="music"):
@@ -224,10 +290,17 @@ class Music(Player, commands.Cog):
 
     async def add_tracks(self, interaction, tracks, first, ready_stream=None, loading_header=""):
         state = self.state(interaction.guild)
+        # Another request can fill the queue while the webhook is in flight.
+        if len(state.queue) + len(tracks) > MAX_QUEUE_SIZE:
+            await self.bot.messages.edit(first, "The queue filled up. Nothing was added.")
+            return False
         state.text_channel = interaction.channel
+        if tracks[0].karaoke:
+            tracks[0].karaoke.enqueued = True
         state.queue.extend(tracks)
         vc = interaction.guild.voice_client
-        if vc.is_playing() or vc.is_paused():
+        if state.current or vc.is_playing() or vc.is_paused():
+            tracks[0].requested_at = None
             if loading_header:
                 try:
                     await self.bot.messages.edit(first, loading_header)
@@ -236,6 +309,7 @@ class Music(Player, commands.Cog):
             await self.panels.refresh_panel(interaction.guild, state)
         else:
             await self.play_next(interaction.guild, first, ready_stream=ready_stream)
+        return True
 
     async def enqueue_prepared(
         self, interaction: discord.Interaction, track: Track,
@@ -243,7 +317,13 @@ class Music(Player, commands.Cog):
         if not await self.control_guard(interaction, feature="karaoke", allow_disconnected=True):
             return False
         voice = interaction.user.voice
-        vc = await self.join_voice(interaction.guild, voice.channel)
+        track.requested_at = asyncio.get_running_loop().time()
+        try:
+            async with asyncio.timeout(STARTUP_SECONDS):
+                vc = await self.join_voice(interaction.guild, voice.channel)
+        except TimeoutError:
+            await self.fail(interaction, "Voice connection timed out.")
+            return False
         if not await self.control_guard(interaction, feature="karaoke"):
             return False
         try:
@@ -254,19 +334,13 @@ class Music(Player, commands.Cog):
         except PublicMessageError as error:
             await self.fail(interaction, str(error))
             return False
-        if not await self.control_guard(interaction, feature="karaoke"):
-            return False
-        track.karaoke.enqueued = True
-        await self.add_tracks(interaction, [track], first)
-        return True
+        state = self.state(interaction.guild)
+        async with state.request_lock:
+            if not await self.control_guard(interaction, feature="karaoke"):
+                return False
+            return await self.add_tracks(interaction, [track], first)
 
-    async def enqueue_playlist(self, interaction: discord.Interaction, url: str):
-        try:
-            title, entries = await self.lookup_media(extract_playlist, url)
-        except Exception as e:
-            log.warning("Playlist lookup failed for %r: %s", url, e)
-            return await self.fail(interaction, "Couldn't read that playlist. Is it a public playlist link?")
-
+    async def enqueue_playlist(self, interaction, title, entries, *, started):
         tracks = []
         for e in entries:
             link = e.get("webpage_url") or e.get("url")
@@ -285,6 +359,7 @@ class Music(Player, commands.Cog):
         if not await self.control_guard(interaction, feature="music"):
             return
 
+        tracks[0].requested_at = started
         header = f"Queued **{len(tracks)}** songs from **{title}**."
         if len(entries) >= MAX_PLAYLIST:
             header += f" (Limited to the first {MAX_PLAYLIST}.)"
@@ -319,18 +394,24 @@ class Music(Player, commands.Cog):
     @app_commands.command(name="skip", description="Skip the current song")
     @app_commands.guild_only()
     async def skip(self, interaction: discord.Interaction):
-        if not await self.control_guard(interaction):
+        if not await self.control_guard(interaction, skipping=True):
             return
-        await self.defer(interaction)
-        vc = interaction.guild.voice_client
-        if vc and (vc.is_playing() or vc.is_paused()):
-            state = self.state(interaction.guild)
-            state.loop = False  # otherwise loop would replay the skipped track
+        guild = interaction.guild
+        state = self.states.get(guild.id)
+        vc = guild.voice_client
+        if not state or not (state.current or state.loading or state.karaoke_request):
+            return await self.fail(interaction, "Nothing is playing.")
+        state.loop = False
+        if state.current:
+            state.current.skipped = True
+        if state.loading:
+            state.loading.cancel()
+        elif not state.current and state.karaoke_request:
+            state.karaoke_request[1].cancel()
+        elif vc and (vc.is_playing() or vc.is_paused()):
             vc.stop()
-            await self.bot.messages.reply(interaction, "Skipped.", ephemeral=True)
-            await self.panels.refresh_panel(interaction.guild, state)
-        else:
-            await self.fail(interaction, "Nothing is playing.")
+        await self.bot.messages.reply(interaction, "Skipped.", ephemeral=True)
+        await self.panels.refresh_panel(guild, state)
 
     @app_commands.command(name="pause", description="Pause playback")
     @app_commands.guild_only()
@@ -424,6 +505,37 @@ class Music(Player, commands.Cog):
 
     # ---------- housekeeping ----------
 
+    @tasks.loop(minutes=5)
+    async def maintenance(self):
+        self.bot.messages.expire_webhooks()
+        for gid, state in list(self.states.items()):
+            guild = self.bot.get_guild(gid)
+            if not (state.current or state.queue or state.pending_requests or state.idle_task
+                    or (guild and guild.voice_client) or gid in self.panels.panel_locks):
+                del self.states[gid]
+        times = os.times()
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024 if sys.platform == "linux" else "n/a"
+        log.info("Resources voice=%d queued=%d pending=%d webhooks=%d peak_rss_mib=%s cpu_seconds=%.1f",
+                 len(self.bot.voice_clients), sum(len(s.queue) for s in self.states.values()),
+                 sum(s.pending_requests for s in self.states.values()), len(self.bot.messages.webhooks), rss,
+                 times.user + times.system + times.children_user + times.children_system)
+
+    @commands.Cog.listener()
+    async def on_guild_remove(self, guild):
+        state = self.states.pop(guild.id, None)
+        if state:
+            await self.clear_tracks(state, "Server removed")
+        for channel in guild.channels:
+            self.bot.messages.webhooks.pop(channel.id, None)
+        await self.panels.remember_panel(guild.id, None)
+
+    @commands.Cog.listener()
+    async def on_guild_channel_delete(self, channel):
+        self.bot.messages.webhooks.pop(channel.id, None)
+        guild_id = channel.guild.id
+        if self.panels.panel_refs.get(str(guild_id), {}).get("channel_id") == channel.id:
+            await self.panels.remember_panel(guild_id, None)
+
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
         """Leave when everyone else has left the channel."""
@@ -444,6 +556,10 @@ class Music(Player, commands.Cog):
             await self.disconnect(member.guild, "Everyone left")
 
     async def cog_unload(self):
+        self.maintenance.cancel()
+        for timer in self.cooldowns.values():
+            timer.cancel()
+        self.cooldowns.clear()
         for guild_id in list(self.states):
             guild = self.bot.get_guild(guild_id)
             if guild:
