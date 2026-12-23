@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
-import tempfile
+from weakref import WeakValueDictionary
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -14,6 +13,7 @@ if TYPE_CHECKING:
     from cogs.player import GuildState
 
 import discord
+from cogs import storage
 from cogs.messages import PublicMessageError
 
 log = logging.getLogger("musicbot")
@@ -103,11 +103,15 @@ def fmt_duration(seconds: int | None) -> str:
 class PlaybackPanels:
     def __init__(self, bot):
         self.bot = bot
-        self.panel_locks: dict[int, asyncio.Lock] = {}
+        self.panel_locks = WeakValueDictionary()
+        self.save_lock = asyncio.Lock()
         self.playback_view = PlaybackView()
         self.panel_file = Path(os.getenv("PLAYBACK_PANEL_FILE") or "playback_panels.json")
+        self.panel_refs = {}
+
+    async def load(self):
         try:
-            self.panel_refs = json.loads(self.panel_file.read_text(encoding="utf-8")) if self.panel_file.exists() else {}
+            self.panel_refs = await storage.read_json(self.panel_file) or {}
         except (OSError, ValueError):
             log.exception("Couldn't load saved playback panel references")
             self.panel_refs = {}
@@ -128,28 +132,23 @@ class PlaybackPanels:
         except (discord.HTTPException, PublicMessageError, KeyError, TypeError):
             log.info("Saved playback panel is unavailable for guild %s", guild.id)
 
-    def remember_panel(self, guild_id, panel):
-        reference = {"channel_id": panel.channel.id, "message_id": panel.id}
-        if self.panel_refs.get(str(guild_id)) == reference:
-            return
-        references = {**self.panel_refs, str(guild_id): reference}
-        self.panel_file.parent.mkdir(parents=True, exist_ok=True)
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=self.panel_file.parent,
-                prefix=f".{self.panel_file.name}.", suffix=".tmp", delete=False,
-            ) as stream:
-                temporary = stream.name
-                json.dump(references, stream)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, self.panel_file)
-            temporary = None
+    async def remember_panel(self, guild_id, panel):
+        key = str(guild_id)
+        reference = {"channel_id": panel.channel.id, "message_id": panel.id} if panel else None
+        async with self.save_lock:
+            if self.panel_refs.get(key) == reference:
+                return
+            references = self.panel_refs.copy()
+            if reference is None:
+                del references[key]
+            else:
+                references[key] = reference
+            try:
+                await storage.write_json(self.panel_file, references)
+            except OSError:
+                log.exception("Couldn't save playback panel references")
+                return
             self.panel_refs = references
-        finally:
-            if temporary is not None:
-                os.unlink(temporary)
 
     def panel_embed(self, guild: discord.Guild, state: GuildState) -> discord.Embed:
         vc = guild.voice_client
@@ -219,7 +218,7 @@ class PlaybackPanels:
                 log.warning("Couldn't publish playback panel: %s", error)
                 return
         state.panel = panel
-        self.remember_panel(guild.id, panel)
+        await self.remember_panel(guild.id, panel)
         obsolete = {message.id: message for message in (previous, first)
                     if message is not None and message.id != panel.id}
         for message in obsolete.values():

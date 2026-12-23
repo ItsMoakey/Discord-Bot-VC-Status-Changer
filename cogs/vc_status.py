@@ -1,13 +1,16 @@
-import json
+import asyncio
 import logging
 import os
 import re
+from collections import ChainMap
 from pathlib import Path
 
 import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
+
+from cogs import storage
 
 log = logging.getLogger("vcstatus")
 
@@ -19,15 +22,80 @@ EMPTY_STATUS = ""
 CUSTOM_EMOJI_PATTERN = re.compile(r"<a?:[A-Za-z0-9_]+:\d+>")
 
 
-def load_assignments() -> dict[int, str]:
-    if DATA_FILE.exists():
-        raw = json.loads(DATA_FILE.read_text())
-        return {int(uid): emoji for uid, emoji in raw.items()}
-    return {}
+def _validate_emojis(emojis: dict, *, allow_deleted: bool = False) -> None:
+    if not isinstance(emojis, dict) or any(
+        not uid.isdecimal() or not (isinstance(value, str) or (allow_deleted and value is None))
+        for uid, value in emojis.items()
+    ):
+        raise ValueError("Invalid VC emoji assignments")
 
 
-def save_assignments(assignments: dict[int, str]) -> None:
-    DATA_FILE.write_text(json.dumps({str(uid): e for uid, e in assignments.items()}, indent=2))
+class StatusStore:
+    """Legacy assignments are read-only defaults. A guild can hide one with null."""
+
+    def __init__(self, path: Path, legacy: dict[str, str], guilds: dict):
+        self.path = path
+        self._legacy = legacy
+        self._guilds = guilds
+        self._lock = asyncio.Lock()
+
+    @classmethod
+    async def load(cls, path: Path):
+        data = await storage.read_json(path) or {}
+        if "guilds" not in data:
+            # A flat file is upgraded on its first successful edit.
+            _validate_emojis(data)
+            return cls(path, data, {})
+        if set(data) != {"legacy", "guilds"} or not isinstance(data["guilds"], dict):
+            raise ValueError("Invalid VC status settings")
+        _validate_emojis(data["legacy"])
+        for guild_id, guild in data["guilds"].items():
+            if not guild_id.isdecimal() or not isinstance(guild, dict):
+                raise ValueError("Invalid VC guild settings")
+            _validate_emojis(guild.get("emojis", {}), allow_deleted=True)
+            paused = guild.get("paused", [])
+            if not isinstance(paused, list) or any(type(cid) is not int for cid in paused):
+                raise ValueError("Invalid paused voice channels")
+        return cls(path, data["legacy"], data["guilds"])
+
+    def emojis(self, guild_id: int) -> ChainMap[str, str | None]:
+        guild = self._guilds.get(str(guild_id), {})
+        return ChainMap(guild.get("emojis", {}), self._legacy)
+
+    def paused(self, guild_id: int, channel_id: int) -> bool:
+        return channel_id in self._guilds.get(str(guild_id), {}).get("paused", ())
+
+    async def _save_guild(self, key: str, **changes) -> None:
+        guild = {**self._guilds.get(key, {}), **changes}
+        guilds = {**self._guilds, key: guild}
+        await storage.write_json(self.path, {"legacy": self._legacy, "guilds": guilds})
+        self._guilds = guilds
+
+    async def set_emoji(self, guild_id: int, user_id: int, emoji: str | None) -> str | None:
+        key, uid = str(guild_id), str(user_id)
+        async with self._lock:
+            overrides = self._guilds.get(key, {}).get("emojis", {})
+            default = self._legacy.get(uid)
+            previous = overrides.get(uid, default)
+            if previous != emoji:
+                updated = overrides.copy()
+                if emoji == default:
+                    del updated[uid]
+                else:
+                    updated[uid] = emoji
+                await self._save_guild(key, emojis=updated)
+            return previous
+
+    async def toggle_pause(self, guild_id: int, channel_id: int) -> bool:
+        key = str(guild_id)
+        async with self._lock:
+            paused = list(self._guilds.get(key, {}).get("paused", ()))
+            if channel_id in paused:
+                paused.remove(channel_id)
+            else:
+                paused.append(channel_id)
+            await self._save_guild(key, paused=paused)
+            return channel_id in paused
 
 
 def readable_emoji(emoji: str) -> str:
@@ -51,13 +119,11 @@ class VCStatus(commands.Cog):
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.user_emojis = load_assignments()
-        # channel IDs where status updates are paused (/vctoggle)
-        self.disabled_channels: set[int] = set()
+        self.store: StatusStore
         self._session: aiohttp.ClientSession | None = None
 
     async def cog_load(self):
-        log.info("%d VC emoji assignment(s) loaded", len(self.user_emojis))
+        self.store = await StatusStore.load(DATA_FILE)
 
     async def cog_unload(self):
         if self._session and not self._session.closed:
@@ -75,12 +141,11 @@ class VCStatus(commands.Cog):
         members = channel.members
         if not members:
             return EMPTY_STATUS
-        emojis = [self.user_emojis[m.id] for m in members if m.id in self.user_emojis]
-        if not emojis:
-            return DEFAULT_EMOJI
-        return " ".join(emojis)
+        assignments = self.store.emojis(channel.guild.id)
+        emojis = (assignments.get(str(member.id)) for member in members)
+        return " ".join(filter(None, emojis)) or DEFAULT_EMOJI
 
-    async def update_channel_status(self, channel: discord.abc.GuildChannel, status: str) -> bool:
+    async def update_channel_status(self, channel: discord.VoiceChannel, status: str) -> bool:
         url = f"https://discord.com/api/v10/channels/{channel.id}/voice-status"
         headers = {
             "Authorization": f"Bot {self.bot.http.token}",
@@ -95,10 +160,12 @@ class VCStatus(commands.Cog):
                 log.warning("#%s -> failed (%s): %s", channel.name, resp.status, await resp.text())
             return ok
 
-    async def refresh_channel(self, channel: discord.abc.GuildChannel):
+    async def refresh_channel(self, channel: discord.VoiceChannel | discord.StageChannel):
+        if not isinstance(channel, discord.VoiceChannel):
+            return True
         if not self.bot.features.enabled(channel.guild.id, "vc_status"):
             return True
-        if channel.id in self.disabled_channels:
+        if self.store.paused(channel.guild.id, channel.id):
             return True
         return await self.update_channel_status(channel, self.pick_status_for(channel))
 
@@ -106,8 +173,8 @@ class VCStatus(commands.Cog):
         if feature != "vc_status":
             return
         failed = False
-        for channel in (*guild.voice_channels, *guild.stage_channels):
-            if channel.id in self.disabled_channels:
+        for channel in guild.voice_channels:
+            if self.store.paused(guild.id, channel.id):
                 continue
             try:
                 if enabled:
@@ -151,8 +218,13 @@ class VCStatus(commands.Cog):
         if not looks_like_emoji(emoji):
             return await interaction.response.send_message("Thats not an emoji 💀", ephemeral=True)
 
-        self.user_emojis[user.id] = emoji
-        save_assignments(self.user_emojis)
+        try:
+            await self.store.set_emoji(interaction.guild.id, user.id, emoji)
+        except OSError:
+            log.exception("Could not save emoji for guild %s", interaction.guild.id)
+            return await interaction.response.send_message(
+                "Couldn't save the emoji. Nothing changed.", ephemeral=True,
+            )
 
         if user.voice and user.voice.channel:
             await self.refresh_channel(user.voice.channel)
@@ -170,13 +242,17 @@ class VCStatus(commands.Cog):
                 ephemeral=True,
             )
 
-        if user.id not in self.user_emojis:
+        try:
+            removed = await self.store.set_emoji(interaction.guild.id, user.id, None)
+        except OSError:
+            log.exception("Could not delete emoji for guild %s", interaction.guild.id)
+            return await interaction.response.send_message(
+                "Couldn't delete the emoji. Nothing changed.", ephemeral=True,
+            )
+        if removed is None:
             return await interaction.response.send_message(
                 f"{user.mention} doesn't have an emoji assigned.", ephemeral=True
             )
-
-        removed = self.user_emojis.pop(user.id)
-        save_assignments(self.user_emojis)
 
         if user.voice and user.voice.channel:
             await self.refresh_channel(user.voice.channel)
@@ -192,7 +268,8 @@ class VCStatus(commands.Cog):
     )
     @app_commands.guild_only()
     async def vclist(self, interaction: discord.Interaction):
-        if not self.user_emojis:
+        assignments = self.store.emojis(interaction.guild.id)
+        if not assignments:
             return await interaction.response.send_message(
                 "No emojis set. Use `/vcadd` to add one.", ephemeral=True
             )
@@ -201,20 +278,21 @@ class VCStatus(commands.Cog):
         vc = member.voice.channel if member and member.voice else None
 
         if vc:
-            shown = [m for m in vc.members if m.id in self.user_emojis]
-            if not shown:
+            lines = [
+                f"{emoji}  {m.mention}" for m in vc.members
+                if (emoji := assignments.get(str(m.id)))
+            ]
+            if not lines:
                 return await interaction.response.send_message(
                     f"Nobody in #{vc.name} has an emoji assigned yet.", ephemeral=True
                 )
             header = f"**Emojis in #{vc.name}:**"
-            lines = [f"{self.user_emojis[m.id]}  {m.mention}" for m in shown]
         else:
             header = "**VC emoji assignments:**"
             lines = []
-            for uid, emoji in self.user_emojis.items():
-                m = interaction.guild.get_member(uid)
-                if m:  # skip users no longer in the server
-                    lines.append(f"{emoji}  {m.mention}")
+            for uid, emoji in assignments.items():
+                if emoji and (member := interaction.guild.get_member(int(uid))):
+                    lines.append(f"{emoji}  {member.mention}")
             if not lines:
                 return await interaction.response.send_message(
                     "No assignments for anyone currently in this server.", ephemeral=True
@@ -251,18 +329,20 @@ class VCStatus(commands.Cog):
                 "You need Manage Channels to pause or resume voice channel statuses.", ephemeral=True,
             )
         member = interaction.guild.get_member(interaction.user.id)
-        if not member or not member.voice or not member.voice.channel:
+        if not member or not member.voice or not isinstance(member.voice.channel, discord.VoiceChannel):
             return await interaction.response.send_message(
-                "You need to be in a voice channel to use this.", ephemeral=True
+                "You need to be in a regular voice channel to use this.", ephemeral=True
             )
 
         channel = member.voice.channel
-        if channel.id in self.disabled_channels:
-            self.disabled_channels.discard(channel.id)
-            msg = f"Resumed **#{channel.name}**."
-        else:
-            self.disabled_channels.add(channel.id)
-            msg = f"Paused **#{channel.name}**."
+        try:
+            paused = await self.store.toggle_pause(interaction.guild.id, channel.id)
+        except OSError:
+            log.exception("Could not toggle status updates for channel %s", channel.id)
+            return await interaction.response.send_message(
+                "Couldn't save the channel setting. Nothing changed.", ephemeral=True,
+            )
+        msg = f"{'Paused' if paused else 'Resumed'} **#{channel.name}**."
         await interaction.response.send_message(msg, ephemeral=True)
 
 

@@ -1,6 +1,9 @@
 """Bot-owned, reusable incoming webhooks for durable public feature messages."""
 
 import asyncio
+from collections import OrderedDict
+from time import monotonic
+from weakref import WeakValueDictionary
 
 import discord
 
@@ -14,8 +17,13 @@ class PublicMessages:
 
     def __init__(self, bot):
         self.bot = bot
-        self.webhooks = {}
-        self.locks = {}
+        self.webhooks = OrderedDict()
+        self.locks = WeakValueDictionary()
+
+    def expire_webhooks(self):
+        cutoff = monotonic() - 1800
+        while self.webhooks and next(iter(self.webhooks.values()))[0] <= cutoff:
+            self.webhooks.popitem(last=False)
 
     @staticmethod
     def payload(content=None, *, embed=None, raw=False):
@@ -32,16 +40,19 @@ class PublicMessages:
         if member is None or not parent.permissions_for(member).manage_webhooks:
             raise PublicMessageError("Grant the bot Manage Webhooks in this channel (and its parent for threads), then try again.")
         async with self.locks.setdefault(parent.id, asyncio.Lock()):
-            cached = self.webhooks.get(parent.id)
+            cached = self.webhooks.pop(parent.id, None)
             if cached is not None:
-                return parent.id, cached
+                self.webhooks[parent.id] = monotonic(), cached[1]
+                return parent.id, cached[1]
             hooks = await parent.webhooks()
             hook = next((hook for hook in hooks if hook.name == self.WEBHOOK_NAME
                          and hook.user is not None and hook.user.id == self.bot.user.id
                          and hook.token is not None), None)
             if hook is None:
                 hook = await parent.create_webhook(name=self.WEBHOOK_NAME, reason="Reusable public feature messages")
-            self.webhooks[parent.id] = hook
+            self.webhooks[parent.id] = monotonic(), hook
+            if len(self.webhooks) > 512:
+                self.webhooks.popitem(last=False)
             return parent.id, hook
 
     async def send(self, channel, content=None, *, embed=None, view=None, raw=False):
@@ -101,9 +112,8 @@ class PublicMessages:
         try:
             return await message.edit(**kwargs)
         except discord.NotFound as error:
-            for channel_id, hook in list(self.webhooks.items()):
-                if hook.id == getattr(message, "webhook_id", None):
-                    self.webhooks.pop(channel_id, None)
+            channel = message.channel
+            self.webhooks.pop(channel.parent_id if isinstance(channel, discord.Thread) else channel.id, None)
             raise PublicMessageError("The public webhook or message was deleted. Run the command again.") from error
         except discord.HTTPException as error:
             raise PublicMessageError("Discord could not update the webhook message. Check channel access and Manage Webhooks permission.") from error

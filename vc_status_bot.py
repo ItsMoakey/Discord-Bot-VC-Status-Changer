@@ -33,10 +33,11 @@ class Bot(commands.Bot):
         intents.members = True          # privileged: enable "Server Members Intent" in the Developer Portal
         intents.message_content = True  # privileged: enable "Message Content Intent" (Instagram links)
         super().__init__(command_prefix="!", intents=intents, tree_cls=FeatureTree)
-        self.features = FeatureStore()
+        self.features: FeatureStore
         self.messages = PublicMessages(self)
 
     async def setup_hook(self):
+        self.features = await FeatureStore.load()
         for ext in EXTENSIONS:
             await self.load_extension(ext)
 

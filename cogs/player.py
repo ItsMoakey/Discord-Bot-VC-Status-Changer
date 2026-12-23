@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
+from weakref import WeakValueDictionary
 
 import discord
 from discord.ext import commands
@@ -22,6 +23,11 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("musicbot.player")
 IDLE_LEAVE_SECONDS = 10
+STARTUP_SECONDS = max(1, int(os.getenv("PLAYBACK_START_TIMEOUT") or 20))
+
+
+class Skipped(Exception):
+    """The loading task was stopped, not the caller waiting on it."""
 
 
 @dataclass
@@ -32,6 +38,9 @@ class Track:
     requester: str
     karaoke: "KaraokeSession | None" = None
     lyrics: LyricsSession | None = None
+    requested_at: float | None = None
+    skipped: bool = False
+    retried: bool = False
 
 
 class GuildState:
@@ -44,6 +53,22 @@ class GuildState:
         self.pending_requests = 0
         self.panel: discord.WebhookMessage | None = None
         self.notice = ""
+        self.request_lock = asyncio.Lock()
+        self.loading: asyncio.Future | None = None
+        self.joining = None
+        self.karaoke_request: tuple[discord.abc.Connectable, asyncio.Task] | None = None
+
+    async def load(self, work, started):
+        self.loading = asyncio.ensure_future(work)
+        try:
+            async with asyncio.timeout_at(started + STARTUP_SECONDS):
+                return await self.loading
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+            raise Skipped from None
+        finally:
+            self.loading = None
 
 
 class Player:
@@ -52,8 +77,9 @@ class Player:
         self.states: dict[int, GuildState] = {}
         self.media_jobs = asyncio.Semaphore(4)
         self.join_sound_file = Path(os.getenv("JOIN_SOUND_FILE") or "join.mp3")
-        self.voice_locks: dict[int, asyncio.Lock] = {}
-        self.play_locks: dict[int, asyncio.Lock] = {}
+        self.voice_locks = WeakValueDictionary()
+        self.play_locks = WeakValueDictionary()
+        self.cooldowns = {}
         self.panels = PlaybackPanels(bot)
 
     def state(self, guild: discord.Guild) -> GuildState:
@@ -111,16 +137,28 @@ class Player:
         await asyncio.sleep(IDLE_LEAVE_SECONDS)
         vc = guild.voice_client
         state = self.states.get(guild.id)
-        if vc is None or vc.is_playing() or vc.is_paused() or (state and (state.queue or state.pending_requests)):
+        if vc is None or vc.is_playing() or vc.is_paused() or (state and (state.current or state.queue or state.pending_requests)):
             return
         if state:
             state.idle_task = None
         await self.disconnect(guild)
 
+    async def open_track(self, track, info, frames):
+        if track.karaoke:
+            return discord.FFmpegOpusAudio(
+                track.karaoke.audio_path, codec="copy", options="-vn -page_duration 100000",
+            ), b""
+        info = info or await self.lookup_media(extract_info, track.webpage_url)
+        track.title = info.get("title") or track.title
+        track.webpage_url = info.get("webpage_url") or track.webpage_url
+        track.duration = info.get("duration") or track.duration
+        return await open_stream(info, self.lookup_media, offset=frames / 50)
+
     async def play_next(
         self, guild: discord.Guild, first: discord.WebhookMessage | None = None,
         header: str = "", completed: Track | None = None,
         ready_stream: tuple[Track, dict] | None = None,
+        ended: bool = False, failed: bool = False,
     ):
         async with self.play_locks.setdefault(guild.id, asyncio.Lock()):
             state = self.states.get(guild.id)
@@ -132,9 +170,18 @@ class Player:
             if state.idle_task:
                 state.idle_task.cancel()
                 state.idle_task = None
+            resume = False
+            if ended and completed and not completed.skipped:
+                elapsed = completed.lyrics.frames / 50
+                if failed or (completed.duration and elapsed + 2 < completed.duration):
+                    resume = not completed.karaoke and not completed.retried
+                    log.warning("Playback interrupted guild=%s elapsed=%.2fs retry=%s", guild.id, elapsed, resume)
+                    if not resume:
+                        state.loop = False
+                        header = "Playback was interrupted. Skipping.\n"
             while True:
                 previous = state.current
-                track = previous if state.loop and previous else (
+                track = previous if (resume or state.loop) and previous else (
                     state.queue.popleft() if state.queue else None
                 )
                 state.current = track
@@ -156,29 +203,22 @@ class Player:
                     state.idle_task = asyncio.create_task(self.leave_after_idle(guild))
                     return
                 feature = "karaoke" if track.karaoke else "music"
-                if not self.bot.features.enabled(guild.id, feature):
-                    state.loop = False
+                if track.skipped or not self.bot.features.enabled(guild.id, feature):
+                    state.loop = resume = False
                     continue
                 source = None
+                started = track.requested_at or asyncio.get_running_loop().time()
+                track.requested_at = None
+                frames = track.lyrics.frames if resume else 0
+                track.retried = resume
+                resume = False
                 try:
-                    first_packet = b""
-                    if track.karaoke:
-                        source = discord.FFmpegOpusAudio(
-                            track.karaoke.audio_path, codec="copy", options="-vn -page_duration 100000",
-                        )
-                    else:
-                        info = prepared_stream or await self.lookup_media(extract_info, track.webpage_url)
-                        if self.states.get(guild.id) is not state or state.current is not track:
-                            return
-                        track.title = info.get("title") or track.title
-                        track.webpage_url = info.get("webpage_url") or track.webpage_url
-                        track.duration = info.get("duration") or track.duration
-                        source, first_packet = await open_stream(info, self.lookup_media)
+                    source, first_packet = await state.load(self.open_track(track, prepared_stream, frames), started)
                     # Discard stale starts if the bot left or the feature changed while opening.
                     if self.states.get(guild.id) is not state or state.current is not track:
                         source.cleanup()
                         return
-                    if not self.bot.features.enabled(guild.id, feature):
+                    if track.skipped or not self.bot.features.enabled(guild.id, feature):
                         source.cleanup()
                         state.loop = False
                         continue
@@ -187,30 +227,41 @@ class Player:
                             self.bot, state.text_channel, track.title,
                             info={"title": track.title, "duration": track.duration},
                         )
-                    source = track.lyrics.wrap_source(source, first_packet)
+                    source = track.lyrics.wrap_source(source, first_packet, offset_frames=frames)
 
                     def after(err, played=track):
-                        if err:
-                            log.error("Player error: %s", err)
                         asyncio.run_coroutine_threadsafe(
-                            self.play_next(guild, completed=played), self.bot.loop
+                            self.play_next(guild, completed=played, ended=True, failed=err is not None),
+                            self.bot.loop,
                         )
 
                     vc.play(source, after=after)
+                except Skipped:
+                    if self.states.get(guild.id) is not state or state.current is not track:
+                        return
+                    state.loop = False
+                    continue
                 except Exception as error:
                     if source is not None:
                         source.cleanup()
                     if self.states.get(guild.id) is not state or state.current is not track:
                         return
-                    log.warning("Failed to play %s: %s", track.title, error)
+                    log.warning("Startup failed guild=%s elapsed=%.2fs error=%s",
+                                guild.id, asyncio.get_running_loop().time() - started, type(error).__name__)
                     state.loop = False
                     header += f"Couldn't play **{track.title}**, skipping.\n"
                     continue
+                log.info("Playback started guild=%s karaoke=%s elapsed=%.2fs offset=%.2fs",
+                         guild.id, bool(track.karaoke), asyncio.get_running_loop().time() - started, frames / 50)
                 track.lyrics.start()
                 await self.panels.announce(state, header.rstrip(), first, fresh=track is not previous)
                 return
 
     async def clear_tracks(self, state: GuildState, reason: str):
+        if state.loading:
+            state.loading.cancel()
+        if state.karaoke_request and state.karaoke_request[1] is not asyncio.current_task():
+            state.karaoke_request[1].cancel()
         tracks = list(state.queue)
         if state.current:
             tracks.append(state.current)
@@ -255,6 +306,9 @@ class Player:
         current = state.current
         if current and matches(current):
             state.loop = False
+            current.skipped = True
+            if state.loading:
+                state.loading.cancel()
             vc = guild.voice_client
             if vc and (vc.is_playing() or vc.is_paused()):
                 vc.stop()
@@ -302,7 +356,12 @@ class Player:
         async with self.voice_locks.setdefault(guild.id, asyncio.Lock()):
             vc = guild.voice_client
             if vc is None:
-                vc = await channel.connect()
+                try:
+                    vc = await channel.connect(timeout=STARTUP_SECONDS)
+                except asyncio.CancelledError:
+                    if guild.voice_client:
+                        await guild.voice_client.disconnect(force=True)
+                    raise
                 state = self.state(guild)
                 if state.idle_task:
                     state.idle_task.cancel()

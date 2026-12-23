@@ -7,8 +7,9 @@ import shlex
 from urllib.parse import parse_qsl, urlencode, urlparse
 
 import discord
-import yt_dlp
 from yt_dlp.extractor.youtube import YoutubeIE, YoutubeSearchIE
+
+from cogs.media_safety import FFMPEG_INPUT_OPTIONS, SafeYoutubeDL, validate_query, validate_url
 
 log = logging.getLogger("musicbot.audio")
 START_TIMEOUT = 4
@@ -16,6 +17,9 @@ YDL_OPTS = {
     "format": "bestaudio/best",
     "noplaylist": True,
     "quiet": True,
+    "socket_timeout": 8,
+    "retries": 1,
+    "extractor_retries": 1,
     "no_warnings": True,
     "default_search": "ytsearch",
     "source_address": "0.0.0.0",
@@ -35,6 +39,9 @@ def single_video_url(query: str) -> str:
 
 def extract_info(query: str) -> dict:
     """Blocking: look up a URL or search term, return the first result's info."""
+    validate_query(query)
+    if urlparse(query).scheme in {"http", "https"}:
+        validate_url(query)
     query = single_video_url(query)
     opts = YDL_OPTS
     if not urlparse(query).scheme or YoutubeIE.suitable(query) or YoutubeSearchIE.suitable(query):
@@ -45,7 +52,7 @@ def extract_info(query: str) -> dict:
             "format": "bestaudio[protocol=https]/best[protocol=https]",
             "extractor_args": {"youtube": {"player_client": ["web_embedded", "default"]}},
         }
-    with yt_dlp.YoutubeDL(opts) as ydl:
+    with SafeYoutubeDL(opts) as ydl:
         info = ydl.extract_info(query, download=False)
     if "entries" in info:
         if info.get("extractor_key") != "YoutubeSearch":
@@ -58,7 +65,8 @@ def extract_info(query: str) -> dict:
 
 
 def stream_input_options(info: dict) -> list[str]:
-    options = ["-rw_timeout", "5000000", "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
+    options = [*FFMPEG_INPUT_OPTIONS, "-rw_timeout", "5000000", "-reconnect", "1",
+               "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
     headers = info.get("http_headers") or {}
     if headers:
         options.extend(["-headers", "".join(f"{k}: {v}\r\n" for k, v in headers.items())])
@@ -85,8 +93,9 @@ def is_playlist_url(query: str) -> bool:
 
 def extract_playlist(url: str) -> tuple[str, list[dict]]:
     """Blocking: list a playlist's entries (titles/links only, no stream URLs) up to MAX_PLAYLIST."""
+    validate_url(url)
     opts = {**YDL_OPTS, "noplaylist": False, "extract_flat": "in_playlist", "playlistend": MAX_PLAYLIST}
-    with yt_dlp.YoutubeDL(opts) as ydl:
+    with SafeYoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
     entries = [e for e in (info.get("entries") or []) if e]
     if not entries:
@@ -122,12 +131,16 @@ def first_packet(source: discord.AudioSource) -> bytes:
     return packet
 
 
-async def open_stream(info: dict, lookup) -> tuple[discord.AudioSource, bytes]:
+async def open_stream(info: dict, lookup, *, offset: float = 0) -> tuple[discord.AudioSource, bytes]:
     async for fmt in stream_candidates(info, lookup):
+        await asyncio.to_thread(validate_url, fmt["url"])
+        options = stream_input_options(fmt)
+        if offset:
+            options.extend(["-ss", str(offset)])
         # Don't put signed URLs from FFmpeg diagnostics in the service log.
         with open(os.devnull, "wb") as stderr:
             source = discord.FFmpegOpusAudio(
-                fmt["url"], before_options=shlex.join(stream_input_options(fmt)),
+                fmt["url"], before_options=shlex.join(options),
                 options="-vn -frame_duration 20 -page_duration 100000", stderr=stderr,
             )
         try:

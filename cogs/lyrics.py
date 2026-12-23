@@ -202,11 +202,10 @@ class ClockedOpus(discord.AudioSource):
         self.cleanup_lock = threading.Lock()
 
     def read(self) -> bytes:
-        if self.session.frames:
-            data = self.source.read()
+        if self.buffered:
+            data, self.buffered = self.buffered, b""
         else:
-            data = self.buffered or first_packet(self.source)
-            self.buffered = b""
+            data = self.source.read() if self.session.frames else first_packet(self.source)
         # Each audio packet contains 20 ms; pausing stops reads.
         if data:
             self.session.frames += 1
@@ -305,9 +304,9 @@ class LyricsSession:
         self.updater: asyncio.Task | None = None
         self.source: ClockedOpus | None = None
 
-    def wrap_source(self, source: discord.AudioSource, buffered: bytes = b"") -> discord.AudioSource:
+    def wrap_source(self, source: discord.AudioSource, buffered: bytes = b"", *, offset_frames: int = 0) -> discord.AudioSource:
         self.close_source()
-        self.frames = 0
+        self.frames = offset_frames
         self.source = ClockedOpus(source, self, buffered)
         return self.source
 
