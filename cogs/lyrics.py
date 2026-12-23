@@ -13,6 +13,7 @@ from difflib import SequenceMatcher
 import aiohttp
 import discord
 
+from cogs.audio import first_packet
 from cogs.messages import PublicMessageError
 
 log = logging.getLogger("musicbot.lyrics")
@@ -193,18 +194,19 @@ async def lookup_lyrics(info: dict) -> Lyrics:
 
 
 class ClockedOpus(discord.AudioSource):
-    def __init__(self, source: discord.AudioSource, session: LyricsSession):
+    def __init__(self, source: discord.AudioSource, session: LyricsSession, buffered: bytes):
         self.source = source
+        self.buffered = buffered
         self.session = session
         self.cleaned = False
         self.cleanup_lock = threading.Lock()
 
     def read(self) -> bytes:
-        data = self.source.read()
-        if not self.session.frames:
-            # discord.py's Ogg reader also yields container headers. Don't send them to voice.
-            while data.startswith((b"OpusHead", b"OpusTags")):
-                data = self.source.read()
+        if self.session.frames:
+            data = self.source.read()
+        else:
+            data = self.buffered or first_packet(self.source)
+            self.buffered = b""
         # Each audio packet contains 20 ms; pausing stops reads.
         if data:
             self.session.frames += 1
@@ -303,10 +305,10 @@ class LyricsSession:
         self.updater: asyncio.Task | None = None
         self.source: ClockedOpus | None = None
 
-    def wrap_source(self, source: discord.AudioSource) -> discord.AudioSource:
+    def wrap_source(self, source: discord.AudioSource, buffered: bytes = b"") -> discord.AudioSource:
         self.close_source()
         self.frames = 0
-        self.source = ClockedOpus(source, self)
+        self.source = ClockedOpus(source, self, buffered)
         return self.source
 
     def close_source(self) -> None:

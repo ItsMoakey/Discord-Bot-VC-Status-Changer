@@ -8,13 +8,12 @@ from unittest.mock import AsyncMock, patch
 
 from yt_dlp.utils import DownloadError
 
-from cogs import karaoke_search as search
-from cogs.karaoke import Instrumental, InstrumentalCache, Karaoke
+from cogs.audio import extract_info, single_video_url, stream_input_options
+from cogs.karaoke import Instrumental, InstrumentalCache, Karaoke, PreparationError
 from cogs.lyrics import Lyrics, LyricsSession
-from cogs.music import Music, single_video_url
+from cogs.music import Music
 
 ORIGINAL = "https://www.youtube.com/watch?v=AAAAAAAAAAA"
-WRONG = "https://www.youtube.com/watch?v=BBBBBBBBBBB"
 MATCH = "https://www.youtube.com/watch?v=CCCCCCCCCCC"
 STREAM = "https://example.test/stream"
 TITLE = "Queen - Bohemian Rhapsody"
@@ -32,51 +31,19 @@ def file_for(link):
 
 
 class SearchTests(unittest.TestCase):
-    def setUp(self):
-        self.source = video(ORIGINAL, TITLE + " (Official Video)")
-        self.candidate = video(MATCH, "Bohemian Rhapsody - Queen (Karaoke Version with Lyrics)")
-
-    def test_only_resolves_matching_finite_instrumental(self):
-        alternatives = [
-            video(WRONG, "Queen - Somebody to Love (Karaoke)"),
-            video(WRONG, TITLE + " (Karaoke with backing vocals)"),
-            video(WRONG, TITLE + " (Karaoke)", duration=100),
-            video(WRONG, TITLE + " (Karaoke)", is_live=True),
-            self.candidate,
-        ]
-        with (patch.object(search, "flat_search", side_effect=[[self.source], alternatives]),
-              patch.object(search, "extract_info", return_value={**self.candidate, "url": STREAM}) as extract):
-            original, found = search.discover_karaoke("queen bohemian rhapsody")
-        self.assertEqual(original["webpage_url"], ORIGINAL)
-        self.assertEqual(found["webpage_url"], MATCH)
-        self.assertEqual(found["url"], STREAM)
-        extract.assert_called_once_with(MATCH, lookup_opts=search.LOOKUP_OPTS)
-
-    def test_unplayable_match_falls_back_to_original(self):
-        with (patch.object(search, "source_info", return_value=self.source),
-              patch.object(search, "flat_search", return_value=[self.candidate]),
-              patch.object(search, "extract_info", side_effect=DownloadError("video unavailable"))):
-            original, found = search.discover_karaoke(ORIGINAL)
-        self.assertEqual(original["webpage_url"], ORIGINAL)
-        self.assertIsNone(found)
-
-    def test_existing_karaoke_link_skips_candidate_search(self):
-        with (patch.object(search, "source_info", return_value=self.candidate),
-              patch.object(search, "flat_search") as flat,
-              patch.object(search, "extract_info", return_value={**self.candidate, "url": STREAM})):
-            _, found = search.discover_karaoke(MATCH)
-        self.assertEqual(found["url"], STREAM)
-        flat.assert_not_called()
-
-    def test_live_original_does_not_search_or_separate(self):
-        with (patch.object(search, "source_info", return_value={**self.source, "is_upcoming": True}),
-              patch.object(search, "flat_search") as flat):
-            with self.assertRaisesRegex(search.PreparationError, "Live streams"):
-                search.discover_karaoke(ORIGINAL)
-        flat.assert_not_called()
-
     def test_watch_link_with_list_stays_a_video(self):
         self.assertEqual(single_video_url(ORIGINAL + "&list=PLexample"), ORIGINAL)
+    def test_ffmpeg_headers_preserve_yt_dlp_request_headers(self):
+        args = stream_input_options({"http_headers": {
+            "User-Agent": "Example Agent",
+            "Referer": "https://www.youtube.com/",
+        }})
+        self.assertEqual(args[-2], "-headers")
+        self.assertEqual(
+            args[-1],
+            "User-Agent: Example Agent\r\nReferer: https://www.youtube.com/\r\n",
+        )
+
 
 
 class CacheTests(unittest.TestCase):
@@ -121,35 +88,40 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         )
         self.music = NS(lookup_media=AsyncMock(), enqueue_prepared=AsyncMock(return_value=False), fail=AsyncMock())
 
-    async def test_stream_match_bypasses_busy_separator(self):
-        self.music.lookup_media.return_value = (None, {**video(MATCH, TITLE), "url": STREAM})
-        async with self.karaoke.heavy_jobs:
-            with patch("cogs.lyrics.lookup_lyrics", new=AsyncMock(return_value=Lyrics())):
-                await asyncio.wait_for(self.karaoke._karaoke(self.interaction, TITLE, self.music), 1)
-        _, track, stream = self.music.enqueue_prepared.await_args.args
-        self.assertTrue(track.karaoke)
-        self.assertEqual(track.webpage_url, MATCH)
-        self.assertEqual(stream, STREAM)
+    async def test_live_media_never_reaches_separation(self):
+        self.music.lookup_media.return_value = video(ORIGINAL, TITLE, is_live=True)
+        await self.karaoke._karaoke(self.interaction, TITLE, self.music)
+        self.music.enqueue_prepared.assert_not_awaited()
+        self.assertIn("Live", self.music.fail.await_args.args[1])
 
-    async def test_no_match_separates_once_then_uses_cache(self):
-        self.music.lookup_media.return_value = (video(ORIGINAL, TITLE), None)
+    async def test_shared_source_separated_once_then_reused_by_url(self):
+        resolved = {**video(ORIGINAL, TITLE), "url": STREAM, "http_headers": {"User-Agent": "test"}}
+        self.music.lookup_media.return_value = resolved
         item = file_for(ORIGINAL)
         self.addCleanup(item.temporary.cleanup)
         with (patch("cogs.karaoke.prepare_audio", new=AsyncMock(return_value=item)) as prepare,
               patch("cogs.lyrics.lookup_lyrics", new=AsyncMock(return_value=Lyrics()))):
             await self.karaoke._karaoke(self.interaction, TITLE, self.music)
             async with self.karaoke.heavy_jobs:
-                await asyncio.wait_for(self.karaoke._karaoke(self.interaction, TITLE, self.music), 1)
-        prepare.assert_awaited_once_with(ORIGINAL)
+                await asyncio.wait_for(self.karaoke._karaoke(self.interaction, ORIGINAL, self.music), 1)
+        self.music.lookup_media.assert_awaited_once_with(extract_info, TITLE)
+        prepare.assert_awaited_once_with(resolved, self.music.lookup_media)
         self.assertEqual(self.music.enqueue_prepared.await_count, 2)
-        self.assertTrue(all(call.args[2] is None for call in self.music.enqueue_prepared.await_args_list))
 
     async def test_failed_separation_never_queues_original(self):
-        self.music.lookup_media.return_value = (video(ORIGINAL, TITLE), None)
-        with patch("cogs.karaoke.prepare_audio", new=AsyncMock(side_effect=search.PreparationError("failed"))):
+        self.music.lookup_media.return_value = video(ORIGINAL, TITLE)
+        with patch("cogs.karaoke.prepare_audio", new=AsyncMock(side_effect=PreparationError("failed"))):
             await self.karaoke._karaoke(self.interaction, TITLE, self.music)
         self.music.enqueue_prepared.assert_not_awaited()
         self.music.fail.assert_awaited_once_with(self.interaction, "failed")
+
+    async def test_blocked_source_does_not_start_separation(self):
+        self.music.lookup_media.side_effect = DownloadError("Sign in")
+        with patch("cogs.karaoke.prepare_audio", new=AsyncMock()) as prepare:
+            await self.karaoke._karaoke(self.interaction, TITLE, self.music)
+        prepare.assert_not_awaited()
+        self.music.enqueue_prepared.assert_not_awaited()
+        self.music.fail.assert_awaited_once()
 
     async def test_playlist_rejected_before_lookup(self):
         await self.karaoke._karaoke(self.interaction, "https://www.youtube.com/playlist?list=PLexample", self.music)
