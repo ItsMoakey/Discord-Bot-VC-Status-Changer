@@ -19,6 +19,7 @@ log = logging.getLogger("bot")
 
 EXTENSIONS = [
     "cogs.features",
+    "cogs.slowmode",
     "cogs.vc_status",
     "cogs.instagram_embed",
     "cogs.music",
@@ -49,6 +50,14 @@ class Bot(commands.Bot):
         else:
             synced = await self.tree.sync()
         log.info("Synced %d command(s): %s", len(synced), [c.name for c in synced])
+
+    async def on_message(self, message: discord.Message):
+        # Discord schedules cog listeners concurrently. Moderate before relaying links.
+        slowmode = self.get_cog("Slowmode")
+        if slowmode and await slowmode.blocked(message):
+            return
+        self.dispatch("allowed_message", message)
+        await super().on_message(message)
 
     async def on_ready(self):
         log.info("Logged in as %s (%s)", self.user, self.user.id)

@@ -40,7 +40,7 @@ class InstagramEmbed(commands.Cog):
         self.bot = bot
 
     @commands.Cog.listener()
-    async def on_message(self, message: discord.Message):
+    async def on_allowed_message(self, message: discord.Message):
         if message.author.bot or not message.guild:
             return
         if not self.bot.features.enabled(message.guild.id, "instagram"):
