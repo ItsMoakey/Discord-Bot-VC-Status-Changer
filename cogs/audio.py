@@ -2,17 +2,20 @@
 
 import asyncio
 import logging
-import os
+import re
 import shlex
+import tempfile
 from urllib.parse import parse_qsl, urlencode, urlparse
 
 import discord
 from yt_dlp.extractor.youtube import YoutubeIE, YoutubeSearchIE
+from yt_dlp.utils import DownloadError
 
 from cogs.media_safety import FFMPEG_INPUT_OPTIONS, SafeYoutubeDL, validate_query, validate_url
 
 log = logging.getLogger("musicbot.audio")
 START_TIMEOUT = 4
+YOUTUBE_CLIENTS = ("web_embedded", "default")
 YDL_OPTS = {
     "format": "bestaudio/best",
     "noplaylist": True,
@@ -37,7 +40,7 @@ def single_video_url(query: str) -> str:
     return query
 
 
-def extract_info(query: str) -> dict:
+def extract_info(query: str, youtube_clients=YOUTUBE_CLIENTS) -> dict:
     """Blocking: look up a URL or search term, return the first result's info."""
     validate_query(query)
     if urlparse(query).scheme in {"http", "https"}:
@@ -50,7 +53,12 @@ def extract_info(query: str) -> dict:
             **YDL_OPTS,
             "check_formats": False,
             "format": "bestaudio[protocol=https]/best[protocol=https]",
-            "extractor_args": {"youtube": {"player_client": ["web_embedded", "default"]}},
+            "extractor_args": {"youtube": {
+                "player_client": youtube_clients,
+                # Different clients can return the same format with independently signed URLs.
+                "formats": ["duplicate"],
+                "skip": ["hls", "dash"],
+            }},
         }
     with SafeYoutubeDL(opts) as ydl:
         info = ydl.extract_info(query, download=False)
@@ -104,14 +112,21 @@ def extract_playlist(url: str) -> tuple[str, list[dict]]:
 
 
 async def stream_candidates(info: dict, lookup):
-    """Refresh signed links once only if every direct YouTube candidate failed."""
+    """Keep distinct direct URLs, including alternate clients for the same format."""
     if info.get("extractor_key") != "Youtube":
         yield info
         return
     seen = set()
-    for attempt in range(2):
-        if attempt:
-            info = await lookup(extract_info, info["webpage_url"])
+    webpage_url = info["webpage_url"]
+    # The embedded player sometimes returns only a denied muxed stream. Try the
+    # default audio clients independently, then refresh the full set once.
+    for clients in (None, ("default",), YOUTUBE_CLIENTS):
+        if clients:
+            try:
+                info = await lookup(extract_info, webpage_url, clients)
+            except DownloadError:
+                log.warning("YouTube stream refresh failed for clients=%s", clients)
+                continue
         if info["url"] not in seen:
             seen.add(info["url"])
             yield info
@@ -137,21 +152,26 @@ async def open_stream(info: dict, lookup, *, offset: float = 0) -> tuple[discord
         options = stream_input_options(fmt)
         if offset:
             options.extend(["-ss", str(offset)])
-        # Don't put signed URLs from FFmpeg diagnostics in the service log.
-        with open(os.devnull, "wb") as stderr:
+        # FFmpeg includes signed URLs in errors. Only log a status code or a fixed reason.
+        with tempfile.TemporaryFile() as stderr:
             source = discord.FFmpegOpusAudio(
                 fmt["url"], before_options=shlex.join(options),
-                options="-vn -frame_duration 20 -page_duration 100000", stderr=stderr,
+                options="-loglevel error -vn -frame_duration 20 -page_duration 100000", stderr=stderr,
             )
-        try:
-            packet = await asyncio.wait_for(asyncio.to_thread(first_packet, source), START_TIMEOUT)
-            if packet:
-                return source, packet
-        except (asyncio.TimeoutError, OSError, discord.DiscordException):
-            pass
-        except BaseException:
+            try:
+                packet = await asyncio.wait_for(asyncio.to_thread(first_packet, source), START_TIMEOUT)
+                if packet:
+                    return source, packet
+                reason = "empty stream"
+            except (asyncio.TimeoutError, OSError, discord.DiscordException) as error:
+                reason = type(error).__name__
+            except BaseException:
+                source.cleanup()
+                raise
             source.cleanup()
-            raise
-        source.cleanup()
-        log.warning("No audio from format %s", fmt.get("format_id"))
+            stderr.seek(0)
+            status = re.search(rb"(?:HTTP error|Server returned) ([45]\d\d)\b", stderr.read(8192))
+            if status:
+                reason = f"HTTP {status[1].decode()}"
+            log.warning("No audio from format %s: %s", fmt.get("format_id"), reason)
     raise ValueError("No playable stream was available.")

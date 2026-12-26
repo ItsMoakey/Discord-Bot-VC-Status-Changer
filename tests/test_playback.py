@@ -4,6 +4,8 @@ import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock, patch
 
+from yt_dlp.utils import DownloadError
+
 from cogs.audio import open_stream
 from cogs.karaoke import PreparationError, prepare_audio
 from cogs.messages import PublicMessages
@@ -199,7 +201,7 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
     async def test_all_formats_denied_reports_failure_and_advances(self):
         self.state.queue.extend([Track(name, name, 42, "me") for name in ("denied", "next")])
         denied = dict(youtube(), title="denied")
-        self.music.lookup_media = AsyncMock(side_effect=[denied, denied, dict(youtube(), title="next")])
+        self.music.lookup_media = AsyncMock(side_effect=[denied, denied, denied, dict(youtube(), title="next")])
         with patch("cogs.audio.discord.FFmpegOpusAudio", side_effect=[packets(), packets(), packets(b"ok")]):
             await self.music.play_next(self.guild)
         self.assertEqual(self.state.current.title, "next")
@@ -215,6 +217,40 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         refresh.assert_awaited_once()
         self.assertEqual(refresh.await_args.args[1], original["webpage_url"])
         self.assertEqual(start.call_args.args[0], "https://example.test/fresh")
+        self.assertEqual(packet, b"ok")
+        source.cleanup()
+
+    async def test_denied_format_uses_other_client_url_without_logging_signed_link(self):
+        original = youtube()
+        original["format_id"] = "251"
+        original["formats"][0]["format_id"] = "251"
+        original["url"] += "?signature=secret"
+        original["formats"][-1]["url"] = original["url"]
+
+        def start(url, *, stderr, **kwargs):
+            if url == original["url"]:
+                stderr.write(f"Error opening input: Server returned 403 Forbidden\n{url}".encode())
+                return packets()
+            self.assertEqual(url, "https://example.test/backup")
+            return packets(b"audio")
+
+        with (patch("cogs.audio.discord.FFmpegOpusAudio", side_effect=start),
+              self.assertLogs("musicbot.audio", level="WARNING") as logs):
+            source, packet = await open_stream(original, AsyncMock())
+        self.assertEqual(packet, b"audio")
+        source.cleanup()
+        self.assertIn("HTTP 403", logs.output[0])
+        self.assertNotIn("secret", str(logs.output))
+
+    async def test_failed_audio_refresh_still_retries_original_video(self):
+        original = dict(youtube(), formats=[])
+        fresh = dict(original, url="https://example.test/fresh")
+        refresh = AsyncMock(side_effect=[DownloadError("unavailable"), fresh])
+        with patch("cogs.audio.discord.FFmpegOpusAudio", side_effect=[packets(), packets(b"ok")]) as start:
+            source, packet = await open_stream(original, refresh, offset=12)
+        self.assertEqual([call.args[1] for call in refresh.await_args_list], [original["webpage_url"]] * 2)
+        self.assertEqual(start.call_args.args[0], fresh["url"])
+        self.assertIn("-ss 12", start.call_args.kwargs["before_options"])
         self.assertEqual(packet, b"ok")
         source.cleanup()
 
