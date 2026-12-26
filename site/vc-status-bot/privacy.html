@@ -41,6 +41,7 @@
       <section>
         <h2>What is saved and for how long</h2>
         <p>The bot saves Discord user IDs with their assigned emojis, server IDs with feature preferences, and server, channel, and message IDs for playback controls. These settings and references can persist across restarts. They don’t expire automatically, and removing the bot does not by itself delete them.</p>
+        <p>In servers with selective slowmode, the bot saves the server ID, member ID and assigned cooldown until a moderator removes the assignment with <code>/unslowmode</code>. It keeps the last accepted message time in memory to delete messages sent too soon. It does not store message content for slowmode.</p>
         <p>Playback queues are held in memory and reset when the bot restarts. Karaoke media is stored in temporary files and normally removed when playback or preparation ends. Diagnostic logs can contain channel names or IDs, media URLs, search terms, and error details. Log retention depends on the host’s logging setup.</p>
       </section>
 
