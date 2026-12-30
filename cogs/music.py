@@ -19,6 +19,7 @@ from cogs.audio import MAX_PLAYLIST, UNAVAILABLE_TITLES, extract_info, extract_p
 from cogs.messages import PublicMessageError
 from cogs.music_controls import PlaybackInput, fmt_duration
 from cogs.player import STARTUP_SECONDS, Player, Skipped, Track
+from cogs.song_search import SongSearch, suggest_songs
 
 log = logging.getLogger("musicbot")
 MAX_QUEUE_SIZE = max(1, int(os.getenv("MAX_QUEUE_SIZE") or 100))
@@ -26,6 +27,10 @@ REQUEST_COOLDOWN = max(0, int(os.getenv("REQUEST_COOLDOWN") or 3))
 
 
 class Music(Player, commands.Cog):
+    def __init__(self, bot: commands.Bot):
+        super().__init__(bot)
+        self.songs = SongSearch()
+
     async def cog_load(self):
         await self.panels.load()
         self.bot.add_view(self.panels.playback_view)
@@ -211,8 +216,9 @@ class Music(Player, commands.Cog):
         started = asyncio.get_running_loop().time()
         if waiting and not playlist:
             # Don't fetch expiring URLs until the track reaches the player.
-            track = Track(query, query, None, interaction.user.display_name)
-            return await self.enqueue_tracks(interaction, [track], f"Queued: **{query}**")
+            title, duration = self.songs.recent.get(query, (query, None))
+            track = Track(title, query, duration, interaction.user.display_name)
+            return await self.enqueue_tracks(interaction, [track], f"Queued: **{title}**")
         try:
             work = asyncio.gather(
                 self.join_voice(guild, channel),
@@ -254,7 +260,8 @@ class Music(Player, commands.Cog):
         )
 
     @app_commands.command(name="play", description="Play a song from a URL or search term")
-    @app_commands.describe(query="Song link, playlist link, or search words")
+    @app_commands.describe(query="Type to find a song, or paste a song or playlist link")
+    @app_commands.autocomplete(query=suggest_songs)
     @app_commands.guild_only()
     async def play(self, interaction: discord.Interaction, query: str):
         await self.enqueue(interaction, query)
@@ -557,6 +564,7 @@ class Music(Player, commands.Cog):
 
     async def cog_unload(self):
         self.maintenance.cancel()
+        self.songs.close()
         for timer in self.cooldowns.values():
             timer.cancel()
         self.cooldowns.clear()

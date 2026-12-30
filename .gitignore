@@ -5,6 +5,7 @@ __pycache__/
 
 # Local credentials and server preferences
 .env
+*cookies*.txt
 feature_settings.json
 slowmode.json
 join_sound_settings.json

@@ -99,6 +99,9 @@ class FeatureTree(app_commands.CommandTree):
         else:
             return True
         if not allowed:
+            if interaction.type is discord.InteractionType.autocomplete:
+                await interaction.response.autocomplete([])
+                return False
             await interaction.response.send_message(
                 f"{label} is disabled for this server. A member with Manage Server "
                 "can enable it with `/toggle`.", ephemeral=True,

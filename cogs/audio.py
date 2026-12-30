@@ -2,9 +2,11 @@
 
 import asyncio
 import logging
+import os
 import re
 import shlex
 import tempfile
+from http.cookiejar import MozillaCookieJar
 from urllib.parse import parse_qsl, urlencode, urlparse
 
 import discord
@@ -16,6 +18,7 @@ from cogs.media_safety import FFMPEG_INPUT_OPTIONS, SafeYoutubeDL, validate_quer
 log = logging.getLogger("musicbot.audio")
 START_TIMEOUT = 4
 YOUTUBE_CLIENTS = ("web_embedded", "default")
+YOUTUBE_COOKIE_FILE = os.getenv("YOUTUBE_COOKIE_FILE")
 YDL_OPTS = {
     "format": "bestaudio/best",
     "noplaylist": True,
@@ -40,7 +43,54 @@ def single_video_url(query: str) -> str:
     return query
 
 
-def extract_info(query: str, youtube_clients=YOUTUBE_CLIENTS) -> dict:
+def _youtube_options(clients):
+    return {
+        **YDL_OPTS,
+        "check_formats": False,
+        "format": "bestaudio[protocol=https]/best[protocol=https]",
+        "extractor_args": {"youtube": {
+            "player_client": clients,
+            # Different clients can return the same format with independently signed URLs.
+            "formats": ["duplicate"],
+            "skip": ["hls", "dash"],
+        }},
+    }
+
+
+def _signed_in_video(video_id: str) -> dict:
+    """Retry one public video, never a user-provided URL, playlist or search."""
+    if not re.fullmatch(r"[\w-]{11}", video_id, re.ASCII):
+        raise ValueError("Invalid YouTube video ID.")
+    jar = MozillaCookieJar(YOUTUBE_COOKIE_FILE)
+    try:
+        jar.load(ignore_discard=True, ignore_expires=True)
+    except (OSError, ValueError):
+        log.warning("Cannot read YouTube session file")
+        raise DownloadError("YouTube session unavailable.") from None
+
+    # Passing cookiefile to yt-dlp would write the jar back on close. Only copy
+    # YouTube cookies into this lookup's in-memory jar, never the shared options.
+    with SafeYoutubeDL(_youtube_options(("default",))) as ydl:
+        for cookie in jar:
+            if cookie.domain.lstrip(".") not in {"youtube.com", "www.youtube.com"}:
+                continue
+            if cookie.expires == 0:
+                cookie.expires = None
+            if not cookie.is_expired():
+                cookie.secure = True
+                ydl.cookiejar.set_cookie(cookie)
+        if not ydl.get_info_extractor("Youtube").is_authenticated:
+            log.warning("YouTube session is missing sign-in cookies or has expired")
+            raise DownloadError("YouTube session unavailable.")
+        info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False, ie_key="Youtube")
+    if (info.get("id") != video_id or info.get("availability") not in {"public", "unlisted"}
+            or info.get("age_limit", 0) >= 18):
+        raise DownloadError("YouTube video is not available for shared playback.")
+    info["_session_used"] = True
+    return info
+
+
+def extract_info(query: str, youtube_clients=None) -> dict:
     """Blocking: look up a URL or search term, return the first result's info."""
     validate_query(query)
     if urlparse(query).scheme in {"http", "https"}:
@@ -48,20 +98,18 @@ def extract_info(query: str, youtube_clients=YOUTUBE_CLIENTS) -> dict:
     query = single_video_url(query)
     opts = YDL_OPTS
     if not urlparse(query).scheme or YoutubeIE.suitable(query) or YoutubeSearchIE.suitable(query):
-        # FFmpeg checks the actual stream. Don't open it twice or use partial HLS audio.
-        opts = {
-            **YDL_OPTS,
-            "check_formats": False,
-            "format": "bestaudio[protocol=https]/best[protocol=https]",
-            "extractor_args": {"youtube": {
-                "player_client": youtube_clients,
-                # Different clients can return the same format with independently signed URLs.
-                "formats": ["duplicate"],
-                "skip": ["hls", "dash"],
-            }},
-        }
-    with SafeYoutubeDL(opts) as ydl:
-        info = ydl.extract_info(query, download=False)
+        opts = _youtube_options(youtube_clients or YOUTUBE_CLIENTS)
+    try:
+        with SafeYoutubeDL(opts) as ydl:
+            info = ydl.extract_info(query, download=False)
+    except DownloadError as error:
+        # A search can fail after yt-dlp has already selected the video.
+        cause = error.exc_info[1] if error.exc_info else None
+        if (not YOUTUBE_COOKIE_FILE or youtube_clients or opts is YDL_OPTS
+                or getattr(cause, "ie", None) != "youtube" or not cause.video_id
+                or "sign in to confirm" not in str(error).lower()):
+            raise
+        return _signed_in_video(cause.video_id)
     if "entries" in info:
         if info.get("extractor_key") != "YoutubeSearch":
             raise ValueError("Choose a single song, not a playlist.")
@@ -77,7 +125,12 @@ def stream_input_options(info: dict) -> list[str]:
                "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
     headers = info.get("http_headers") or {}
     if headers:
-        options.extend(["-headers", "".join(f"{k}: {v}\r\n" for k, v in headers.items())])
+        public_headers = "".join(
+            f"{k}: {v}\r\n" for k, v in headers.items()
+            if k.lower() not in {"cookie", "authorization", "proxy-authorization"}
+        )
+        if public_headers:
+            options.extend(["-headers", public_headers])
     return options
 
 
@@ -118,14 +171,23 @@ async def stream_candidates(info: dict, lookup):
         return
     seen = set()
     webpage_url = info["webpage_url"]
-    # The embedded player sometimes returns only a denied muxed stream. Try the
-    # default audio clients independently, then refresh the full set once.
-    for clients in (None, ("default",), YOUTUBE_CLIENTS):
-        if clients:
+    video_id = info.get("id")
+    # Reserve the last refresh for a configured session. Never sign in twice.
+    for attempt in range(3):
+        if attempt:
             try:
-                info = await lookup(extract_info, webpage_url, clients)
-            except DownloadError:
-                log.warning("YouTube stream refresh failed for clients=%s", clients)
+                if attempt == 2 and YOUTUBE_COOKIE_FILE and video_id:
+                    info = await lookup(_signed_in_video, video_id)
+                else:
+                    # Try the audio-only lookup before repeating the full client set.
+                    clients = ("visionos",) if attempt == 1 else YOUTUBE_CLIENTS
+                    info = await lookup(extract_info, webpage_url, clients)
+            except DownloadError as error:
+                log.warning("YouTube stream refresh %d failed", attempt)
+                if attempt == 1 and "sign in to confirm" in str(error).lower() and not YOUTUBE_COOKIE_FILE:
+                    # Don't immediately repeat a challenged request. The player's
+                    # startup deadline and /skip still apply during this pause.
+                    await asyncio.sleep(2)
                 continue
         if info["url"] not in seen:
             seen.add(info["url"])
@@ -137,6 +199,8 @@ async def stream_candidates(info: dict, lookup):
                 continue
             seen.add(url)
             yield fmt
+        if info.get("_session_used"):
+            return
 
 
 def first_packet(source: discord.AudioSource) -> bytes:

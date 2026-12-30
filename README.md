@@ -52,6 +52,8 @@ Reusable webhooks do not have interaction tokens' 15-minute expiry. Private erro
 
 Plays audio from YouTube, SoundCloud and other sites supported by yt-dlp, with a per-server queue.
 
+Type at least two characters in `/play` or `/karaoke` to see up to ten YouTube Music matches, like `My Way - Frank Sinatra [04:35]`. Pick one to request that recording, or submit your own search or link. Suggestions send partial searches to YouTube Music as you type. The playback panel’s input forms accept text and links without autocomplete.
+
 | Command | What it does |
 |---|---|
 | `/play <url or search>` | Play or queue a song. A playlist link (YouTube `/playlist?list=...`, SoundCloud sets) queues the first 50 songs; a video link with `&list=` on it plays just that video |
@@ -77,6 +79,12 @@ Plays audio from YouTube, SoundCloud and other sites supported by yt-dlp, with a
 - Use search words or public HTTP(S) links without credentials. Local paths, private addresses and other protocols are rejected. Also restrict outbound traffic at the host level as described under Setup.
 - **Lyrics** on the playback webhook toggles lyrics for the current song independently of vocal removal. Each normal `/play` song starts with lyrics **off**; each karaoke song starts with lyrics **on**. Turning lyrics on for normal music looks them up without downloading or separating audio, and live lyrics use the song's current playback position. Turning them off stops display updates without stopping audio; turning them back on reuses the lyrics webhook message. The **Full lyrics / Live lyrics** toggle and page buttons remain on that message.
 - The bot leaves when everyone else leaves the channel or a few seconds after the music ends (`IDLE_LEAVE_SECONDS` in `cogs/player.py`). Pending requests keep it connected. Queues are in memory and reset on restart.
+
+#### Optional YouTube sign-in
+
+By default the bot stays signed out. If YouTube repeatedly rejects playback, you can set `YOUTUBE_COOKIE_FILE` to an absolute path outside the repository and restart the bot. Use a [YouTube-only Netscape export](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies) from a dedicated account. The file grants access to the session. Keep it private, grant the service read-only access, and never paste it in chat or commit it. YouTube may expire the session or suspend the account.
+
+Requests from any server can trigger the fallback. Searches and playlists stay anonymous. For `/play` and `/karaoke`, the bot can retry a selected video after a sign-in challenge or when anonymous streams fail. It accepts only matching public or unlisted videos without an adult rating from that retry. YouTube can still refuse playback. Clear the setting and restart to disable the fallback.
 
 #### Join sound
 
@@ -238,6 +246,7 @@ cogs/slowmode.py        selective message cooldowns for individual members
 slowmode_guilds.json    servers where selective slowmode is available
 cogs/instagram_embed.py Instagram link embeds
 cogs/music.py           music commands and resource reporting
+cogs/song_search.py     song suggestions for /play and /karaoke
 cogs/player.py          voice connections, queue advancement and recovery
 cogs/audio.py           shared media lookup and FFmpeg startup
 cogs/media_safety.py    public media URL checks and yt-dlp transport

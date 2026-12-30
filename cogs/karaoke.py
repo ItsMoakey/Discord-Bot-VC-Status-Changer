@@ -26,6 +26,7 @@ from cogs.messages import PublicMessageError
 from cogs.audio import extract_info, is_playlist_url, stream_candidates, stream_input_options, validate_query
 from cogs.media_safety import validate_url
 from cogs.player import Track
+from cogs.song_search import suggest_songs
 
 log = logging.getLogger("musicbot.karaoke")
 PCM_RATE = 44100
@@ -370,7 +371,8 @@ class Karaoke(commands.Cog):
         return await self._acquire(existing)
 
     @app_commands.command(name="karaoke", description="Play a song without vocals, with lyrics")
-    @app_commands.describe(query="Song link or search words (one song, not a playlist)")
+    @app_commands.describe(query="Type to find a song, or paste a single song link")
+    @app_commands.autocomplete(query=suggest_songs)
     @app_commands.guild_only()
     async def karaoke(self, interaction: discord.Interaction, query: str) -> None:
         music = self.bot.get_cog("Music")
