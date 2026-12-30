@@ -1,0 +1,597 @@
+use crate::{
+    Data, Error,
+    media::{Info, Instrumental},
+    panels::Snapshot,
+    serenity::{self, ChannelId, GuildId, UserId},
+    setting,
+    webhooks::Post,
+};
+use songbird::{
+    Event, EventContext, EventHandler, Songbird, TrackEvent,
+    events::EventData,
+    input::{File, Input, codecs},
+    tracks::{PlayMode, Track, TrackHandle},
+};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::{Mutex, oneshot};
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+
+pub struct Player {
+    voice: Arc<Songbird>,
+    rooms: Mutex<HashMap<GuildId, Arc<Room>>>,
+    pub join_file: PathBuf,
+    pub max_queue: usize,
+    pub cooldown: Duration,
+    pub timeout: Duration,
+}
+
+#[derive(Default)]
+pub struct Room {
+    pub state: Mutex<State>,
+    pub requests: Mutex<()>,
+    display: Mutex<()>,
+}
+
+pub struct Item {
+    pub info: Info,
+    pub requester: String,
+    pub instrumental: Option<Instrumental>,
+}
+impl Item {
+    pub fn karaoke(&self) -> bool {
+        self.instrumental.is_some()
+    }
+}
+
+pub struct Active {
+    pub info: Info,
+    requester: String,
+    karaoke: bool,
+    pub lyrics: bool,
+    pub handle: Option<TrackHandle>,
+    pub paused: bool,
+    pub stop: CancellationToken,
+}
+
+#[derive(Default)]
+pub struct State {
+    pub queue: VecDeque<Item>,
+    pub current: Option<Active>,
+    pub voice: Option<ChannelId>,
+    pub text: Option<ChannelId>,
+    pub looping: bool,
+    pub preparing: Option<Arc<CancellationToken>>,
+    pub loading: Option<Arc<CancellationToken>>,
+    pub idle: Option<CancellationToken>,
+    pub cooldowns: HashMap<UserId, Instant>,
+    pub notice: String,
+    driver: Option<CancellationToken>,
+}
+impl State {
+    pub fn pending(&self) -> bool {
+        self.preparing.is_some() || self.loading.is_some()
+    }
+    pub fn busy(&self) -> bool {
+        self.current.is_some() || !self.queue.is_empty() || self.pending()
+    }
+    pub fn skip(&mut self) -> bool {
+        self.looping = false;
+        if let Some(active) = &self.current {
+            active.stop.cancel();
+        } else if !self.queue.is_empty() {
+            self.queue.pop_front();
+        } else if let Some(load) = self.loading.as_ref().or(self.preparing.as_ref()) {
+            load.cancel();
+        } else {
+            return false;
+        }
+        true
+    }
+    fn disable(&mut self, karaoke: bool) {
+        self.queue.retain(|item| item.karaoke() != karaoke);
+        if let Some(token) = if karaoke {
+            &self.preparing
+        } else {
+            &self.loading
+        } {
+            token.cancel();
+        }
+        if let Some(active) = &self.current
+            && active.karaoke == karaoke
+        {
+            self.looping = false;
+            active.stop.cancel();
+        }
+    }
+    fn snapshot(&self) -> Snapshot {
+        let active = self.current.as_ref().filter(|a| a.handle.is_some());
+        Snapshot {
+            voice: self.voice,
+            title: active.map(|a| a.info.title.clone()),
+            duration: active.and_then(|a| a.info.duration),
+            requester: active.map(|a| a.requester.clone()).unwrap_or_default(),
+            paused: active.is_some_and(|a| a.paused),
+            looping: self.looping,
+            lyrics: active.is_some_and(|a| a.lyrics),
+            queued: self.queue.len(),
+            notice: self.notice.clone(),
+        }
+    }
+}
+
+impl Player {
+    pub fn new(voice: Arc<Songbird>) -> Result<Self, Error> {
+        let number = |name: &str, default: u64| {
+            setting(name)
+                .map(|s| s.parse::<u64>())
+                .unwrap_or(Ok(default))
+        };
+        Ok(Self {
+            voice,
+            rooms: Mutex::default(),
+            join_file: setting("JOIN_SOUND_FILE")
+                .unwrap_or_else(|| "join.mp3".into())
+                .into(),
+            max_queue: number("MAX_QUEUE_SIZE", 100)?.max(1) as usize,
+            cooldown: Duration::from_secs(number("REQUEST_COOLDOWN", 3)?),
+            timeout: Duration::from_secs(number("PLAYBACK_START_TIMEOUT", 20)?.max(1)),
+        })
+    }
+    pub async fn room(&self, guild: GuildId) -> Arc<Room> {
+        self.rooms.lock().await.entry(guild).or_default().clone()
+    }
+    pub fn connected(&self, guild: GuildId) -> bool {
+        self.voice.get(guild).is_some()
+    }
+    pub async fn maintain(&self) {
+        let mut rooms = self.rooms.lock().await;
+        let mut queued = 0;
+        let mut pending = 0;
+        rooms.retain(|_, room| {
+            let Ok(mut s) = room.state.try_lock() else {
+                return true;
+            };
+            s.cooldowns.retain(|_, at| at.elapsed() < self.cooldown);
+            queued += s.queue.len();
+            pending += usize::from(s.pending());
+            Arc::strong_count(room) > 1 || s.voice.is_some() || s.busy() || !s.cooldowns.is_empty()
+        });
+        info!(
+            voice = self.voice.iter().count(),
+            queued, pending, "Playback resources"
+        );
+    }
+    pub async fn disable(&self, ctx: &serenity::Context, data: &Data, guild: GuildId, key: &str) {
+        let room = self.room(guild).await;
+        room.state.lock().await.disable(key == "karaoke");
+        room.refresh(ctx, data, guild, false, None).await;
+    }
+    pub async fn disconnect(
+        &self,
+        ctx: &serenity::Context,
+        data: &Data,
+        guild: GuildId,
+        reason: &str,
+    ) {
+        let room = self.room(guild).await;
+        let state = room.state.lock().await;
+        self.close(ctx, data, guild, reason, &room, state).await;
+    }
+
+    async fn close(
+        &self,
+        ctx: &serenity::Context,
+        data: &Data,
+        guild: GuildId,
+        reason: &str,
+        room: &Room,
+        mut state: tokio::sync::MutexGuard<'_, State>,
+    ) {
+        if let Some(token) = state.driver.take() {
+            token.cancel();
+        }
+        if let Some(token) = state.idle.take() {
+            token.cancel();
+        }
+        if let Some(active) = state.current.take() {
+            active.stop.cancel();
+            if let Some(handle) = active.handle {
+                let _ = handle.stop();
+            }
+        }
+        if let Some(token) = state.loading.take() {
+            token.cancel();
+        }
+        if let Some(token) = state.preparing.take() {
+            token.cancel();
+        }
+        state.voice = None;
+        state.queue.clear();
+        state.looping = false;
+        state.notice = reason.into();
+        if self.voice.get(guild).is_some() {
+            let _ = self.voice.remove(guild).await;
+        }
+        data.lyrics.finish(guild, reason).await;
+        drop(state);
+        if reason != "Server removed" {
+            room.refresh(ctx, data, guild, false, None).await;
+        }
+    }
+    pub async fn voice_update(
+        &self,
+        ctx: &serenity::Context,
+        data: &Data,
+        old: Option<&serenity::VoiceState>,
+        new: &serenity::VoiceState,
+    ) -> Result<(), Error> {
+        let Some(guild) = new.guild_id else {
+            return Ok(());
+        };
+        let Some(room) = self.rooms.lock().await.get(&guild).cloned() else {
+            return Ok(());
+        };
+        let me = ctx.cache.current_user().id;
+        let before = old.and_then(|v| v.channel_id);
+        if before == new.channel_id {
+            return Ok(());
+        }
+        let mut state = room.state.lock().await;
+        let Some(mut channel) = state.voice else {
+            return Ok(());
+        };
+        if new.user_id == me {
+            let Some(to) = new.channel_id else {
+                if before == Some(channel) {
+                    drop(state);
+                    self.disconnect(ctx, data, guild, "Disconnected").await;
+                }
+                return Ok(());
+            };
+            state.voice = Some(to);
+            channel = to;
+        } else if before != Some(channel) {
+            return Ok(());
+        }
+        let alone = ctx.cache.guild(guild).is_some_and(|g| {
+            !g.voice_states.values().any(|v| {
+                v.channel_id == Some(channel)
+                    && v.user_id != me
+                    && !g.members.get(&v.user_id).is_some_and(|m| m.user.bot)
+            })
+        });
+        drop(state);
+        if alone {
+            self.disconnect(ctx, data, guild, "Everyone left").await;
+        }
+        Ok(())
+    }
+}
+
+struct End(oneshot::Sender<(u64, bool)>);
+// Songbird handlers may be called repeatedly. Consume only the first terminal event.
+struct Finished(std::sync::Mutex<Option<End>>);
+#[serenity::async_trait]
+impl EventHandler for Finished {
+    async fn act(&self, event: &EventContext<'_>) -> Option<Event> {
+        if let EventContext::Track(tracks) = event
+            && let Some((state, _)) = tracks.first()
+            && let Some(End(notify)) = self.0.lock().unwrap().take()
+        {
+            let _ = notify.send((
+                state.position.as_secs(),
+                matches!(state.playing, PlayMode::Errored(_)),
+            ));
+        }
+        Some(Event::Cancel)
+    }
+}
+
+async fn play(
+    call: &Arc<Mutex<songbird::Call>>,
+    input: Input,
+) -> (TrackHandle, oneshot::Receiver<(u64, bool)>) {
+    let (tx, rx) = oneshot::channel();
+    let mut track = Track::new(input);
+    track.events.add_event(
+        EventData::new(
+            Event::Track(TrackEvent::End),
+            Finished(std::sync::Mutex::new(Some(End(tx)))),
+        ),
+        Duration::ZERO,
+    );
+    (call.lock().await.play_only(track), rx)
+}
+
+async fn connect(
+    data: &Data,
+    guild: GuildId,
+    channel: ChannelId,
+) -> Result<Arc<Mutex<songbird::Call>>, Error> {
+    let manager = &data.player.voice;
+    // current_channel can still be set after a failed join. Ask Songbird to
+    // verify the driver connection before handing over the next track.
+    let arriving = match manager.get(guild) {
+        Some(call) => call.lock().await.current_connection().is_none(),
+        None => true,
+    };
+    let call = manager.join(guild, channel).await?;
+    if arriving && data.enabled(guild, "join_sound").await? && data.player.join_file.is_file() {
+        let (_, end) = play(&call, File::new(data.player.join_file.clone()).into()).await;
+        let _ = end.await;
+    }
+    Ok(call)
+}
+
+async fn open(data: &Data, item: &Item, offset: u64) -> Result<(Info, Input), Error> {
+    let url = &item.info.webpage_url;
+    let (info, input) = if let Some(audio) = &item.instrumental {
+        // Keep the cache lease alive until Songbird closes its file.
+        (item.info.clone(), File::new(audio.clone()).into())
+    } else if url.starts_with("local:") {
+        let song = data
+            .library
+            .resolve(url)
+            .ok_or("Library track no longer available")?;
+        (item.info.clone(), File::new(song.path.clone()).into())
+    } else {
+        data.media.stream(url, offset).await?
+    };
+    let ready = input
+        .make_playable_async(codecs::get_codec_registry(), codecs::get_probe())
+        .await?;
+    Ok((info, ready))
+}
+
+impl Room {
+    pub async fn show(
+        &self,
+        ctx: &serenity::Context,
+        data: &Data,
+        guild: GuildId,
+        fresh: bool,
+        first: Option<Post>,
+    ) -> Result<(), Error> {
+        let _serial = self.display.lock().await;
+        let (channel, snapshot) = {
+            let s = self.state.lock().await;
+            (s.text, s.snapshot())
+        };
+        if let Some(channel) = channel {
+            data.panels
+                .show(ctx, data, guild, channel, snapshot, fresh, first)
+                .await?;
+        }
+        Ok(())
+    }
+    pub async fn refresh(
+        &self,
+        ctx: &serenity::Context,
+        data: &Data,
+        guild: GuildId,
+        fresh: bool,
+        first: Option<Post>,
+    ) {
+        if let Err(e) = self.show(ctx, data, guild, fresh, first).await {
+            warn!(%guild,%e,"Couldn't publish playback panel");
+        }
+    }
+    pub fn wake(
+        self: &Arc<Self>,
+        state: &mut State,
+        ctx: &serenity::Context,
+        data: &Data,
+        guild: GuildId,
+        first: Option<Post>,
+    ) {
+        if state.driver.is_some() {
+            return;
+        }
+        if let Some(idle) = state.idle.take() {
+            idle.cancel();
+        }
+        let lifetime = CancellationToken::new();
+        state.driver = Some(lifetime.clone());
+        let (room, ctx, data) = (self.clone(), ctx.clone(), data.clone());
+        tokio::spawn(async move {
+            tokio::select! {biased;
+                _=lifetime.cancelled()=>{},
+                _=room.drive(&ctx,&data,guild,first)=>{},
+            }
+        });
+    }
+    async fn drive(
+        &self,
+        ctx: &serenity::Context,
+        data: &Data,
+        guild: GuildId,
+        mut first: Option<Post>,
+    ) {
+        let mut notice = String::new();
+        loop {
+            let mut s = self.state.lock().await;
+            let Some(mut item) = s.queue.pop_front() else {
+                s.notice = notice;
+                s.driver = None;
+                let idle = CancellationToken::new();
+                s.idle = Some(idle.clone());
+                drop(s);
+                self.refresh(ctx, data, guild, false, first).await;
+                tokio::select! {
+                    _=idle.cancelled()=>return,
+                    _=tokio::time::sleep(Duration::from_secs(10))=>{}
+                }
+                let state = self.state.lock().await;
+                if !idle.is_cancelled() && !state.busy() && state.voice.is_some() {
+                    // Keep the room locked from the idle check until disconnection.
+                    // Otherwise a request arriving at the deadline can be discarded.
+                    data.player
+                        .close(ctx, data, guild, "Disconnected", self, state)
+                        .await;
+                }
+                return;
+            };
+            let stop = CancellationToken::new();
+            let karaoke = item.karaoke();
+            s.current = Some(Active {
+                info: item.info.clone(),
+                requester: item.requester.clone(),
+                karaoke,
+                lyrics: karaoke,
+                handle: None,
+                paused: false,
+                stop: stop.clone(),
+            });
+            drop(s);
+            let mut offset = 0;
+            let mut retried = false;
+            let mut fresh = true;
+            loop {
+                let (voice, text) = {
+                    let s = self.state.lock().await;
+                    let (Some(voice), Some(text)) = (s.voice, s.text) else {
+                        return;
+                    };
+                    (voice, text)
+                };
+                let setup = async {
+                    tokio::try_join!(connect(data, guild, voice), open(data, &item, offset))
+                };
+                let result = tokio::select! {biased;
+                    _=stop.cancelled()=>break,
+                    res=tokio::time::timeout(data.player.timeout,setup)=>res,
+                };
+                let (call, (info, input)) = match result {
+                    Ok(Ok(v)) => v,
+                    failed => {
+                        let reason = match failed {
+                            Ok(Err(e)) => {
+                                warn!(%guild,%e,"Playback startup failed");
+                                crate::user_error(&e)
+                            }
+                            _ => "Playback startup timed out.".into(),
+                        };
+                        notice =
+                            format!("Couldn't play **{}**. {reason} Skipping.", item.info.title);
+                        self.state.lock().await.looping = false;
+                        break;
+                    }
+                };
+                if stop.is_cancelled() {
+                    break;
+                }
+                item.info = info;
+                let (handle, end) = play(&call, input).await;
+                let mut s = self.state.lock().await;
+                let Some(active) = s.current.as_mut() else {
+                    let _ = handle.stop();
+                    return;
+                };
+                active.info = item.info.clone();
+                active.handle = Some(handle.clone());
+                active.paused = false;
+                let enabled = active.lyrics;
+                s.notice = std::mem::take(&mut notice);
+                drop(s);
+                data.lyrics
+                    .start(
+                        ctx,
+                        data,
+                        guild,
+                        text,
+                        item.info.clone(),
+                        handle.clone(),
+                        enabled,
+                        offset,
+                    )
+                    .await;
+                self.refresh(ctx, data, guild, fresh, first.take()).await;
+                let (played, error) = tokio::select! {biased;
+                    _=stop.cancelled()=>{let _=handle.stop();break;},
+                    result=end=>result.unwrap_or((0,true)),
+                };
+                let elapsed = offset + played;
+                let interrupted = error || item.info.duration.is_some_and(|d| elapsed + 2 < d);
+                let mut s = self.state.lock().await;
+                let Some(active) = s.current.as_mut() else {
+                    return;
+                };
+                active.handle = None;
+                if stop.is_cancelled() {
+                    break;
+                }
+                fresh = false;
+                if interrupted {
+                    if !retried && !karaoke && !item.info.webpage_url.starts_with("local:") {
+                        offset = elapsed;
+                        retried = true;
+                        continue;
+                    }
+                    s.looping = false;
+                    notice = "Playback was interrupted. Skipping.".into();
+                    break;
+                }
+                if !s.looping {
+                    break;
+                }
+                retried = false;
+                offset = 0;
+            }
+            if let Some(call) = data.player.voice.get(guild) {
+                call.lock().await.stop();
+            }
+            data.lyrics
+                .finish(
+                    guild,
+                    if stop.is_cancelled() {
+                        "Skipped"
+                    } else {
+                        "Finished"
+                    },
+                )
+                .await;
+            self.state.lock().await.current = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn disabling_music_leaves_karaoke_preparation_skippable() {
+        let music = Arc::new(CancellationToken::new());
+        let karaoke = Arc::new(CancellationToken::new());
+        let mut state = State {
+            loading: Some(music.clone()),
+            preparing: Some(karaoke.clone()),
+            ..Default::default()
+        };
+        state.disable(false);
+        assert!(music.is_cancelled());
+        assert!(!karaoke.is_cancelled());
+        state.loading = None;
+        assert!(state.skip());
+        assert!(karaoke.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn guilds_cannot_cancel_each_others_requests() -> Result<(), Error> {
+        let player = Player::new(Songbird::serenity())?;
+        let a = player.room(GuildId::new(1)).await;
+        let b = player.room(GuildId::new(2)).await;
+        let token = Arc::new(CancellationToken::new());
+        a.state.lock().await.loading = Some(token.clone());
+        assert!(!b.state.lock().await.skip());
+        assert!(!token.is_cancelled());
+        assert!(player.room(GuildId::new(1)).await.state.lock().await.skip());
+        assert!(token.is_cancelled());
+        Ok(())
+    }
+}

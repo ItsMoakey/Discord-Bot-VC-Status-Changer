@@ -1,5 +1,18 @@
 ### Discord bot with VC emoji statuses, Instagram embeds, music, and karaoke.
 
+### Rust version (`rust-rewrite`)
+
+The Rust bot uses Serenity and Poise for Discord, Songbird for voice, and SQLite for server settings. It runs the existing Python media tools as workers for search, stream selection, lyrics and karaoke. It doesn't need a second Discord connection for those workers.
+
+1. Install stable Rust, CMake, a C/C++ compiler, Python 3.11 or newer and FFmpeg with libopus. Install `requirements.txt` and the karaoke backend you want as described below.
+2. Use a separate Discord application for testing. Enable the same intents and permissions as the Python version. Put its token in `RUST_DISCORD_TOKEN`, set `DEV_GUILD_ID` to your test server and set `RUST_MEDIA_PYTHON` to the Python executable with the dependencies installed. Without `DEV_GUILD_ID`, commands register globally, except for the slowmode allowlist. Don't run two gateways with the same token.
+3. From the repository root run `cargo test --locked` and `cargo run --locked --release`. Use the same outbound network restrictions as for the Python deployment. To include an authorized local audio collection in search, set `MUSIC_LIBRARY` to its directory. This requires a test server and makes that collection available to its members.
+4. On first start, Rust imports the configured JSON settings, VC emojis, slowmode assignments and playback panel references into `market-pliers.sqlite3` (`RUST_DATABASE`). It doesn't write changes back to Python's JSON files. Use a separate database for testing. Queues and temporary karaoke audio aren't restored after restart.
+
+The Rust player shows the current recording, requester and queue status. **Show commands** opens a private guide with clickable slash commands. Use `/controls` to move the player, `/lyrics` to toggle lyrics, and `/lyrics action:live`, `full`, `previous` or `next` to change the view. All playback actions use commands. The private `/features` settings panel still has admin toggles.
+
+### Python version and shared features
+
 For the bot hosted by ItsMoakey: [Terms of Service](https://bot.itsmoakey.net/terms.html) and [Privacy Policy](https://bot.itsmoakey.net/privacy.html). The static pages are in `site/vc-status-bot/`.
 
 - To use, create a bot in the Discord Developer Portal, invite it to your server with the "Manage Channels" permission, and set its token as an environment variable named `DISCORD_TOKEN` (or put it in a `.env` file, see `.env.example`).

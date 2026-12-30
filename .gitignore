@@ -11,3 +11,8 @@ slowmode.json
 join_sound_settings.json
 vc_emojis.json
 playback_panels.json
+
+# Rust builds and local SQLite databases
+/target/
+*.sqlite3
+*.sqlite3-*
