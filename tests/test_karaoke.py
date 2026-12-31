@@ -180,7 +180,7 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
 
                 with patch("cogs.karaoke.prepare_audio", side_effect=separate):
                     tasks = [
-                        asyncio.create_task(karaoke.local_instrumental(query, NS(start=AsyncMock()), self.music))
+                        asyncio.create_task(karaoke.prepare_instrumental(query, self.music, NS(start=AsyncMock())))
                         for query in (ORIGINAL, MATCH, STREAM)
                     ]
                     try:
@@ -198,8 +198,8 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(item.temporary.cleanup)
         with patch("cogs.karaoke.prepare_audio", return_value=item) as separate:
             first, second = await asyncio.gather(
-                self.karaoke.local_instrumental(TITLE, NS(start=AsyncMock()), self.music),
-                self.karaoke.local_instrumental(TITLE, NS(start=AsyncMock()), self.music),
+                self.karaoke.prepare_instrumental(TITLE, self.music, NS(start=AsyncMock())),
+                self.karaoke.prepare_instrumental(TITLE, self.music),
             )
         separate.assert_awaited_once()
         first.release()

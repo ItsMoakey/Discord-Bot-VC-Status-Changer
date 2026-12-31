@@ -307,11 +307,12 @@ class Karaoke(commands.Cog):
             raise ValueError("KARAOKE_CACHE_MB must be a non-negative integer.")
         self.cache = InstrumentalCache(cache_mb * 1024 * 1024)
 
-    async def local_instrumental(self, query: str, progress: PreparationProgress, music) -> Instrumental:
+    async def prepare_instrumental(self, query: str, music, progress: PreparationProgress | None = None) -> Instrumental:
         cached = self.cache.acquire(query)
         if cached is not None:
             return cached
-        await progress.start()
+        if progress is not None:
+            await progress.start()
         job = self.resolved.get(query) or self.pending.get(query)
         if job is None:
             job = self.pending[query] = _Preparation(query, asyncio.create_task(self._prepare(query, music)))
@@ -423,7 +424,7 @@ class Karaoke(commands.Cog):
         accepted = False
         progress = PreparationProgress(interaction)
         try:
-            instrumental = await self.local_instrumental(query, progress, music)
+            instrumental = await self.prepare_instrumental(query, music, progress)
             info = instrumental.info
             if not self.bot.features.enabled(guild.id, "karaoke"):
                 raise PreparationError("Karaoke was disabled while this track was being prepared.")

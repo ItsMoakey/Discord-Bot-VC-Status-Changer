@@ -10,11 +10,8 @@ import os
 import re
 import struct
 import sys
-import tempfile
 import threading
-import wave
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from types import SimpleNamespace
 
 from yt_dlp.utils import DownloadError
@@ -190,49 +187,6 @@ async def stream(output, request: dict) -> None:
         source.cleanup()
 
 
-async def prepare_local(key: str, path: Path, max_seconds: int):
-    """Use only catalog paths supplied separately by Rust, never a submitted query."""
-    from cogs import karaoke
-
-    rate = karaoke.PCM_RATE
-    limit = rate * max_seconds
-    temporary = tempfile.TemporaryDirectory(prefix="discord-karaoke-")
-    target = Path(temporary.name) / "instrumental.opus"
-    ffmpeg = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-threads", "1"]
-    try:
-        with tempfile.TemporaryDirectory(dir=temporary.name) as work:
-            root = Path(work)
-            wav = root / "input.wav"
-            await karaoke.run_process([
-                *ffmpeg, "-xerror", "-protocol_whitelist", "file", "-format_whitelist",
-                "aac,aiff,caf,flac,mov,matroska,mp3,ogg,wav", "-i", str(path),
-                "-vn", "-map_metadata", "-1", "-map_chapters", "-1",
-                "-af", f"aresample={rate},atrim=end_sample={limit + 1}", "-ac", "2", "-c:a", "pcm_s16le",
-                "-fs", str(limit * 4 + 65536), str(wav),
-            ], root, "decode")
-            with wave.open(str(wav), "rb") as pcm:
-                frames = pcm.getnframes()
-            if frames > limit:
-                raise MediaError(f"Karaoke songs can't be longer than {max_seconds} seconds.")
-            if not frames:
-                raise MediaError("The selected library track contains no audio.")
-            await karaoke.run_process([
-                sys.executable, str(Path(__file__).with_name("karaoke_worker.py")), str(root / "stems"), str(wav),
-            ], root, "separation")
-            instrumental = root / "stems" / "no_vocals.wav"
-            if not instrumental.is_file() or instrumental.stat().st_size <= 44:
-                raise MediaError("Separation finished without a usable instrumental. No original audio was queued.")
-            await karaoke.run_process([
-                *ffmpeg, "-i", str(instrumental), "-vn", "-c:a", "libopus", "-ar", "48000", "-ac", "2",
-                "-b:a", "128k", "-frame_duration", "20", str(target),
-            ], root, "ffmpeg")
-        info = {"webpage_url": key, "title": path.stem, "duration": max(1, round(frames / rate))}
-        return karaoke.Instrumental(info, temporary, target)
-    except BaseException:
-        temporary.cleanup()
-        raise
-
-
 class Worker:
     def __init__(self, output):
         from cogs import karaoke, song_search
@@ -246,38 +200,6 @@ class Worker:
 
     async def lookup_media(self, function, *args):
         return await asyncio.get_running_loop().run_in_executor(self.lookups, function, *args)
-
-    async def local_job(self, key: str, path: Path):
-        async with self.karaoke.heavy_jobs:
-            item = await prepare_local(key, path, self.karaoke.max_seconds)
-            self.karaoke.cache.remember(item)
-            return item
-
-    async def instrumental(self, query: str, local: str | None):
-        from cogs.karaoke import _Preparation
-
-        if local is not None:
-            path = Path(local)
-            if not path.is_absolute() or path.is_symlink() or not path.is_file():
-                raise MediaError("That library track is no longer available.")
-            stat = path.stat()
-            key = f"\0{query}:{stat.st_mtime_ns}:{stat.st_size}"
-        else:
-            validate(query)
-            if audio.is_playlist_url(query):
-                raise MediaError("Use a single song, not a playlist.")
-            key = query
-
-        # Reuse the cog's canonical-URL coalescing, waiter cancellation and cache leases.
-        engine = self.karaoke
-        item = engine.cache.acquire(key)
-        if item is not None:
-            return item
-        job = engine.resolved.get(key) or engine.pending.get(key)
-        if job is None:
-            prepare = self.local_job(key, path) if local is not None else engine._prepare(key, self)
-            job = engine.pending[key] = _Preparation(key, asyncio.create_task(prepare))
-        return await engine._acquire(job)
 
     async def dispatch(self, request: dict):
         op = request["op"]
@@ -313,11 +235,12 @@ class Worker:
                 raise MediaError("Couldn't find any playable songs in that playlist.")
             return tracks
         if op == "instrumental":
-            local = request.get("local")
-            item = await self.instrumental(query, local)
+            validate(query)
+            if audio.is_playlist_url(query):
+                raise MediaError("Use a single song, not a playlist.")
+            item = await self.karaoke.prepare_instrumental(query, self)
             self.leases[request["id"]] = item
-            link = query if local is not None else item.info["webpage_url"]
-            return {"info": metadata(item.info, link), "path": item.audio_path}
+            return {"info": metadata(item.info, item.info["webpage_url"]), "path": item.audio_path}
         raise MediaError("Unsupported media request.")
 
     def release(self, request_id: int) -> None:

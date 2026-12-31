@@ -3,7 +3,7 @@ use crate::{
     media::Info,
     player::{Item, State},
     public, reply,
-    serenity::{AutocompleteChoice, ChannelId, CommandId, CreateEmbed, GuildId},
+    serenity::{AutocompleteChoice, ChannelId, CommandId, CreateEmbed},
     user_error,
     webhooks::Post,
 };
@@ -79,19 +79,15 @@ async fn suggestions(ctx: Context<'_>, query: &str) -> Vec<AutocompleteChoice> {
     {
         return vec![];
     }
-    let mut choices = data.library.search(guild, query);
-    choices.truncate(10);
-    if choices.len() < 10
-        && !query.starts_with("local:")
-        && let Ok(Ok(found)) = tokio::time::timeout(
-            Duration::from_millis(2300),
-            data.media.search(ctx.author().id.get(), query),
-        )
-        .await
+    match tokio::time::timeout(
+        Duration::from_millis(2300),
+        data.media.search(ctx.author().id.get(), query),
+    )
+    .await
     {
-        choices.extend(found.into_iter().take(10 - choices.len()));
+        Ok(Ok(choices)) => choices,
+        _ => Vec::new(),
     }
-    choices
 }
 
 /// Play or queue music from a search, song link or playlist.
@@ -118,57 +114,28 @@ async fn karaoke(
 
 async fn prepare(
     data: &Data,
-    guild: GuildId,
     query: &str,
     karaoke: bool,
     requester: &str,
 ) -> Result<Vec<Item>, Error> {
-    let song = data.library.resolve(guild, query);
-    if song.is_none() && query.starts_with("local:") {
-        return Err(rejected("Track not found in this library."));
-    }
-    let make = |info| Item {
-        info,
-        requester: requester.into(),
-        instrumental: None,
-    };
     if karaoke {
-        let (mut info, audio) = data
-            .media
-            .instrumental(
-                song.map_or(query, |s| &s.id),
-                song.map(|s| s.path.as_path()),
-            )
-            .await?;
-        if let Some(s) = song {
-            info.title = s.title.clone();
-            info.webpage_url = s.id.clone();
-        }
+        let (info, audio) = data.media.instrumental(query).await?;
         return Ok(vec![Item {
             info,
             requester: requester.into(),
             instrumental: Some(audio),
         }]);
     }
-    if let Some(s) = song {
-        return Ok(vec![make(Info {
-            title: s.title.clone(),
-            // Retain the requested URL in case its local copy disappears while queued.
-            webpage_url: if query.contains("://") {
-                query.to_owned()
-            } else {
-                s.id.clone()
-            },
-            duration: s.duration,
-            ..Default::default()
-        })]);
-    }
     Ok(data
         .media
         .tracks(query)
         .await?
         .into_iter()
-        .map(make)
+        .map(|info| Item {
+            info,
+            requester: requester.into(),
+            instrumental: None,
+        })
         .collect())
 }
 
@@ -315,7 +282,7 @@ async fn request(ctx: Context<'_>, query: &str, karaoke: bool) -> Result<(), Err
     }
     let started = Instant::now();
     let preparation = async {
-        let work = prepare(data, guild, query, karaoke, &requester);
+        let work = prepare(data, query, karaoke, &requester);
         tokio::select! { biased;
             _ = token.cancelled() => Ok(Vec::new()),
             result = async {

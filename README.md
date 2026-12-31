@@ -13,11 +13,7 @@ The Rust player shows the current recording, requester and queue status. **Show 
 
 If a media worker exits before replying, the bot retries the request once. Failed loading or queue announcements don't stop playback. Use `/queue` to check what was accepted. Temporary search and playlist lookup failures get one retry within the startup deadline. If a stream stops sending audio for 15 seconds, the player tries to resume the same recording once, then moves on. It won't substitute a different recording if the provider requires sign-in. The server logs show command names, resolved titles, startup times, playback progress and failure reasons.
 
-#### Optional local recordings
-
-Set `MUSIC_LIBRARY` to a directory of audio you're authorized to share and `MUSIC_LIBRARY_GUILD_ID` to the one Discord server allowed to use it. In test mode the server defaults to `DEV_GUILD_ID` and must match it. Restart the bot after adding files. Everyone in that server can search the collection.
-
-To play an exact local copy instead of relying on YouTube, name the file `Title [VIDEO_ID].flac` with the 11-character video ID inside the brackets. Other supported audio formats work too. A matching link, autocomplete selection or playlist entry uses that file first. If the mapping is missing or ambiguous, the bot uses the original link. `/karaoke` can also use a mapped copy for a single song.
+`/play` streams online audio without storing a music collection. `/karaoke` needs temporary disk space to separate vocals. Set `KARAOKE_CACHE_MB=0` to discard instrumentals after use instead of keeping them for repeat requests.
 
 ### Python version and shared features
 

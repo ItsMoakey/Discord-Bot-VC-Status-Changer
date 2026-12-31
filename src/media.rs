@@ -339,24 +339,14 @@ impl Media {
         self.call(json!({"op":"lyrics", "info":info})).await
     }
 
-    pub async fn instrumental(
-        &self,
-        query: &str,
-        local: Option<&Path>,
-    ) -> Result<(Info, Instrumental), Error> {
+    pub async fn instrumental(&self, query: &str) -> Result<(Info, Instrumental), Error> {
         #[derive(Deserialize)]
         struct Prepared {
             info: Info,
             path: PathBuf,
         }
-        let local = local
-            .map(|path| {
-                path.to_str()
-                    .ok_or_else(|| MediaError("Unsupported library file name.".into()))
-            })
-            .transpose()?;
         let (prepared, ticket) = self
-            .dispatch::<Prepared>(json!({"op":"instrumental", "query":query, "local":local}))
+            .dispatch::<Prepared>(json!({"op":"instrumental", "query":query}))
             .await?;
         Ok((
             prepared.info,
@@ -554,6 +544,7 @@ mod tests {
     async fn worker_rejects_private_links_and_still_accepts_plain_queries() -> Result<(), Error> {
         let media = Media::new().await?;
         for query in [
+            "local:abandoned-track",
             "file:///etc/passwd",
             "http://127.0.0.1/private",
             "../join.mp3",
@@ -669,7 +660,7 @@ pump(sys.stdout.buffer, Silence(), packet)"#,
     #[tokio::test]
     async fn only_the_last_clone_releases_a_prepared_file() {
         let (media, mut messages) = test_media();
-        let mut request = std::pin::pin!(media.instrumental("song", None));
+        let mut request = std::pin::pin!(media.instrumental("song"));
         assert!(futures::poll!(&mut request).is_pending());
         let Message::Call(id, _, reply) = messages.recv().await.unwrap() else {
             panic!()

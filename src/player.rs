@@ -364,60 +364,19 @@ fn log_title(info: &Info) -> &str {
     &info.title
 }
 
-async fn library_input(
-    library: &crate::library::Library,
-    guild: GuildId,
-    url: &str,
-) -> Result<Option<(Info, Input)>, Error> {
-    let Some(song) = library.resolve(guild, url) else {
-        if url.starts_with("local:") {
-            return Err("Library track no longer available".into());
-        }
-        return Ok(None);
-    };
-    let input = Input::from(File::new(song.path.clone()))
-        .make_playable_async(codecs::get_codec_registry(), codecs::get_probe())
-        .await;
-    match input {
-        Ok(ready) => {
-            let info = Info {
-                title: song.title.clone(),
-                webpage_url: song.id.clone(),
-                duration: song.duration,
-                ..Default::default()
-            };
-            info!(%guild, "Playing authorized library copy");
-            Ok(Some((info, ready)))
-        }
-        Err(error) if url.starts_with("local:") => Err(error.into()),
-        Err(_) => {
-            warn!(%guild, "Library copy is unreadable, trying requested link");
-            Ok(None)
-        }
-    }
-}
-
 async fn open(
     data: &Data,
-    guild: GuildId,
     item: &Item,
     offset: u64,
     stalled: CancellationToken,
 ) -> Result<(Info, Input), Error> {
-    let url = &item.info.webpage_url;
     let (info, input) = if let Some(audio) = &item.instrumental {
         // Keep the cache lease alive until Songbird closes its file.
         (item.info.clone(), File::new(audio.clone()).into())
     } else {
-        // Resolve again at the head of the queue, including individual playlist entries.
-        // Never reopen a file at zero while recovering a remote stream mid-song.
-        if offset == 0
-            && (url.starts_with("local:") || url.contains("://"))
-            && let Some(local) = library_input(&data.library, guild, url).await?
-        {
-            return Ok(local);
-        }
-        data.media.stream(url, offset, stalled).await?
+        data.media
+            .stream(&item.info.webpage_url, offset, stalled)
+            .await?
     };
     let ready = input
         .make_playable_async(codecs::get_codec_registry(), codecs::get_probe())
@@ -547,7 +506,7 @@ impl Room {
                     tokio::try_join!(
                         async { connect(data, guild, voice).await.map_err(|e| ("voice", e)) },
                         async {
-                            open(data, guild, &item, offset, stalled.clone())
+                            open(data, &item, offset, stalled.clone())
                                 .await
                                 .map_err(|e| ("audio", e))
                         }
@@ -672,60 +631,6 @@ impl Room {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[tokio::test]
-    async fn linked_copy_plays_without_provider_access_and_stays_in_its_guild() -> Result<(), Error>
-    {
-        use crate::library::Library;
-        let dir = tempfile::tempdir()?;
-        let file = dir.path().join("Silence [_hogn0qkYrs].wav");
-        let mut wav = b"RIFFd\x1f\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\x40\x1f\0\0".to_vec();
-        wav.extend([128; 8000]);
-        std::fs::write(&file, &wav)?;
-        let guild = GuildId::new(1);
-        let other = GuildId::new(2);
-        let library = Library::load(dir.path().to_owned(), guild).await?;
-        let link = "https://www.youtube.com/watch?v=_hogn0qkYrs";
-        let (info, input) = library_input(&library, guild, link).await?.unwrap();
-        assert_eq!(info.title, "Silence");
-        assert_eq!(info.duration, Some(1));
-        assert!(info.webpage_url.starts_with("local:"));
-        drop(input);
-        for url in [
-            "https://youtu.be/_hogn0qkYrs?si=example",
-            "https://music.youtube.com/watch?list=example&v=_hogn0qkYrs",
-        ] {
-            assert_eq!(library.resolve(guild, url).unwrap().id, info.webpage_url);
-        }
-        for url in [
-            "https://www.youtube.com/watch?v=_hogn0qkYRS",
-            "https://other.example/watch?v=_hogn0qkYrs",
-            "https://www.youtube.com/watch?v=_hogn0qkYrs&v=another",
-            "https://www.youtube.com/playlist?list=_hogn0qkYrs",
-            "https://user:pw@youtu.be/_hogn0qkYrs",
-        ] {
-            assert!(library.resolve(guild, url).is_none());
-        }
-        assert!(library.search(other, "Silence").is_empty());
-        assert!(library_input(&library, other, link).await?.is_none());
-        assert!(
-            library_input(&library, other, &info.webpage_url)
-                .await
-                .is_err()
-        );
-
-        std::fs::write(dir.path().join("Duplicate [_hogn0qkYrs].wav"), &wav)?;
-        let duplicate = Library::load(dir.path().to_owned(), guild).await?;
-        assert!(duplicate.resolve(guild, link).is_none());
-        std::fs::remove_file(file)?;
-        assert!(library_input(&library, guild, link).await?.is_none());
-        assert!(
-            library_input(&library, guild, &info.webpage_url)
-                .await
-                .is_err()
-        );
-        Ok(())
-    }
-
     #[test]
     fn playback_logs_exclude_unresolved_queries_and_signed_links() {
         let mut info = Info {

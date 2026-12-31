@@ -1,5 +1,4 @@
 mod features;
-mod library;
 mod lyrics;
 mod media;
 mod moderation;
@@ -35,7 +34,6 @@ struct Inner {
     commands: HashMap<String, serenity::CommandId>,
     status: status::Status,
     moderation: moderation::Moderation,
-    library: library::Library,
     webhooks: webhooks::Webhooks,
     panels: panels::Panels,
     media: media::Media,
@@ -257,21 +255,6 @@ async fn main() -> Result<(), Error> {
     let status = status::Status::new()?;
     let moderation = moderation::Moderation::new(&db).await?;
     let panels = panels::Panels::new(&db).await?;
-    let library = match setting("MUSIC_LIBRARY") {
-        Some(root) => {
-            let guild = setting("MUSIC_LIBRARY_GUILD_ID")
-                .map(|s| s.parse::<GuildId>())
-                .transpose()?
-                .or(dev)
-                .ok_or("Set MUSIC_LIBRARY_GUILD_ID before exposing a local music library")?;
-            if dev.is_some_and(|id| id != guild) {
-                return Err("MUSIC_LIBRARY_GUILD_ID must match DEV_GUILD_ID in test mode".into());
-            }
-            library::Library::load(root.into(), guild).await?
-        }
-        None => library::Library::default(),
-    };
-    info!(tracks = library.len(), "Loaded library");
     let mut commands = features::commands();
     commands.extend(status::commands());
     commands.extend(moderation.commands());
@@ -307,7 +290,6 @@ async fn main() -> Result<(), Error> {
                     commands,
                     status,
                     moderation,
-                    library,
                     webhooks: Default::default(),
                     panels,
                     media,
