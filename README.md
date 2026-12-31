@@ -5,9 +5,9 @@
 The Rust bot uses Serenity and Poise for Discord, Songbird for voice, and SQLite for server settings. It runs the existing Python media tools as workers for search, stream selection, lyrics and karaoke. It doesn't need a second Discord connection for those workers.
 
 1. Install stable Rust, CMake, a C/C++ compiler, Python 3.11 or newer and FFmpeg with libopus. Install `requirements.txt` and the karaoke backend you want as described below.
-2. Use a separate Discord application for testing. Enable the same intents and permissions as the Python version. Put its token in `RUST_DISCORD_TOKEN`, set `DEV_GUILD_ID` to your test server and set `RUST_MEDIA_PYTHON` to the Python executable with the dependencies installed. Without `DEV_GUILD_ID`, commands register globally, except for the slowmode allowlist. Don't run two gateways with the same token.
+2. Use a separate Discord application for testing. Enable the same intents and permissions as the Python version. Put its token in `RUST_DISCORD_TOKEN`, set `DEV_GUILD_ID` to your test server and set `RUST_MEDIA_PYTHON` to the Python executable with the dependencies installed. Without `DEV_GUILD_ID`, the bot registers its shared commands globally. Don't run two gateways with the same token.
 3. From the repository root run `cargo test --locked` and `cargo run --locked --release`. Use the same outbound network restrictions as for the Python deployment.
-4. On first start, Rust imports the configured JSON settings, VC emojis, slowmode assignments and playback panel references into `market-pliers.sqlite3` (`RUST_DATABASE`). It doesn't write changes back to Python's JSON files. Use a separate database for testing.
+4. On first start, Rust imports the configured JSON settings, VC emojis and playback panel references into `market-pliers.sqlite3` (`RUST_DATABASE`). It doesn't write changes back to Python's JSON files. Use a separate database for testing.
 
 The Rust bot saves the current track and queue in SQLite, including requester names and source references, not audio. After a restart, use `/queue` to review the saved songs. Join voice and use `/resume` to restart the interrupted song from the beginning, or `/leave` to clear the queue. The bot won't rejoin on its own. Karaoke instrumentals are prepared again as needed.
 
@@ -42,20 +42,9 @@ The choices are **Voice channel statuses**, **Instagram embeds**, **Music**, **K
 - Existing `join_sound_settings.json` preferences are imported when the feature settings file is first created. If the old location was customized, keep `JOIN_SOUND_SETTINGS_FILE` set for that first launch; subsequent changes use only the new feature settings file.
 
 
-### Selective slowmode
-
-Servers `1565395374619758602` and `920854867235450990` are enabled by default. Members with **Timeout Members** can use:
-
-- `/slowmode name:@Alex timeinseconds:30` to set or update Alex's cooldown. Choose 1 to 21,600 seconds (6 hours).
-- `/unslowmode name:@Alex` to remove it.
-
-Each member has one timer across the server, including threads. The first message goes through. Until the timer expires, the bot deletes new messages and replies without extending the wait. Messages may appear briefly. The bot doesn't send DMs or post warnings when it deletes a message. The bot needs **View Channel** and **Manage Messages** wherever it should enforce the limit. This doesn't change Discord's channel slowmode. Moderators can't target bots, other administrators, the owner, or members at or above their role. Moderators and owners can test on themselves until `/unslowmode` or restart, but can't change their own moderator-assigned limits. The owner can manage lower-ranked moderators.
-
-Edit `slowmode_guilds.json` next to `vc_status_bot.py` and restart to change which servers have the commands. Set a server ID to `false` and restart before removing its entry so Discord clears the commands. Assignments are saved by server and member ID in `slowmode.json` (`SLOWMODE_FILE` overrides the path). Stop the bot before editing assignments by hand. Restarting resets the running timers, not the assignments.
-
 ### Instagram embeds
 
-Instagram links no longer embed in Discord, so when someone posts an Instagram post, reel, or share link the bot publishes the proxy link through a reusable webhook (default proxy `fxinstagram.com`) and hides the original empty preview.
+Set `EMBED_DOMAIN=oginstagram.com` in `.env` to use OGInstagram. When someone shares an Instagram post, reel, or share link, the bot posts the OGInstagram preview through a reusable webhook and hides the original empty preview.
 
 - Enable **Message Content Intent** for the bot in the Developer Portal (Bot → Privileged Gateway Intents), otherwise it can't see links.
 - Give the bot **Send Messages**, **Embed Links**, **Manage Webhooks**, and **Manage Messages** (the latter is only needed to hide the original preview).
@@ -263,8 +252,6 @@ Set `DEV_GUILD_ID` in `.env` while testing so slash commands appear instantly in
 vc_status_bot.py        entry point, loads the cogs
 cogs/vc_status.py       VC emoji statuses
 cogs/features.py        saved server feature switches and slash-command gates
-cogs/slowmode.py        selective message cooldowns for individual members
-slowmode_guilds.json    servers where selective slowmode is available
 cogs/instagram_embed.py Instagram link embeds
 cogs/music.py           music commands and resource reporting
 cogs/song_search.py     song suggestions for /play and /karaoke
