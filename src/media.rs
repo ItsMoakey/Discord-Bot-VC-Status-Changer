@@ -137,9 +137,9 @@ async fn reap(mut child: Child) {
     }
 }
 
-fn encode(id: u64, mut request: Value) -> Result<Vec<u8>, MediaError> {
+fn encode(id: u64, request: &mut Value) -> Result<Vec<u8>, MediaError> {
     request["id"] = id.into();
-    let mut line = serde_json::to_vec(&request).map_err(|_| unavailable())?;
+    let mut line = serde_json::to_vec(request).map_err(|_| unavailable())?;
     if line.len() >= MAX_LINE {
         return Err(MediaError("That media request is too long.".into()));
     }
@@ -270,32 +270,50 @@ impl Media {
         Ok(media)
     }
 
-    async fn dispatch<T: DeserializeOwned>(&self, request: Value) -> Result<(T, Ticket), Error> {
+    async fn dispatch<T: DeserializeOwned>(
+        &self,
+        mut request: Value,
+    ) -> Result<(T, Ticket), Error> {
         let slot = self
             .requests
             .clone()
             .try_acquire_owned()
             .map_err(|_| MediaError(BUSY.into()))?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let bytes = encode(id, request)?;
-        let tx = {
-            let mut current = self.worker.lock().unwrap();
-            if current.is_closed() {
-                *current = start_worker()?;
-            }
-            current.clone()
-        };
-        let (reply, response) = oneshot::channel();
-        tx.send(Message::Call(id, bytes, reply))
-            .map_err(|_| unavailable())?;
         let mut ticket = Ticket {
             id,
-            tx: Some(tx),
+            tx: None,
             slot: Some(slot),
         };
-        let data = response.await.map_err(|_| unavailable())?.decode()?;
-        ticket.slot = None;
-        Ok((data, ticket))
+        // Only a lost IPC channel is replayable. A provider refusal is a complete
+        // response, and must never trigger another lookup.
+        for attempt in 0..2 {
+            let bytes = encode(id, &mut request)?;
+            let tx = {
+                let mut current = self.worker.lock().unwrap();
+                if current.is_closed() {
+                    *current = start_worker()?;
+                }
+                current.clone()
+            };
+            let (reply, response) = oneshot::channel();
+            if tx.send(Message::Call(id, bytes, reply)).is_ok() {
+                ticket.tx = Some(tx);
+                if let Ok(response) = response.await {
+                    let data = response.decode()?;
+                    ticket.slot = None;
+                    return Ok((data, ticket));
+                }
+                ticket.tx = None;
+            }
+            if attempt == 0 {
+                tracing::warn!(
+                    id,
+                    "Media worker disconnected before replying, restarting request"
+                );
+            }
+        }
+        Err(unavailable().into())
     }
 
     async fn call<T: DeserializeOwned>(&self, request: Value) -> Result<T, Error> {
@@ -313,12 +331,8 @@ impl Media {
             .await
     }
 
-    pub async fn recent(&self, query: &str) -> Result<Option<Info>, Error> {
-        self.call(json!({"op": "recent", "query":query})).await
-    }
-
-    pub async fn playlist(&self, query: &str) -> Result<Option<Vec<Info>>, Error> {
-        self.call(json!({"op": "playlist", "query":query})).await
+    pub async fn tracks(&self, query: &str) -> Result<Vec<Info>, Error> {
+        self.call(json!({"op": "tracks", "query":query})).await
     }
 
     pub async fn lyrics(&self, info: &Info) -> Result<LyricData, Error> {
@@ -360,9 +374,30 @@ impl Media {
         stalled: CancellationToken,
     ) -> Result<(Info, Input), Error> {
         let _slot = self.starting.acquire().await.map_err(|_| unavailable())?;
-        let bytes = encode(0, json!({"query":query, "offset":offset}))?;
+        let bytes = encode(0, &mut json!({"query":query, "offset":offset}))?;
+        if let Some(stream) = Self::stream_once(&bytes, stalled.clone()).await? {
+            return Ok(stream);
+        }
+        tracing::warn!(
+            offset,
+            "Stream worker exited before audio setup, retrying once"
+        );
+        Self::stream_once(&bytes, stalled)
+            .await?
+            .ok_or_else(|| unavailable().into())
+    }
+
+    async fn stream_once(
+        bytes: &[u8],
+        stalled: CancellationToken,
+    ) -> Result<Option<(Info, Input)>, Error> {
         let (mut child, mut stdin, stdout) = spawn(true)?;
-        stdin.write_all(&bytes).await.map_err(|_| unavailable())?;
+        if let Err(error) = stdin.write_all(bytes).await {
+            if error.kind() == io::ErrorKind::BrokenPipe {
+                return Ok(None);
+            }
+            return Err(unavailable().into());
+        }
         let (stop, dropped) = oneshot::channel();
         tokio::spawn(async move {
             tokio::select! {
@@ -380,6 +415,12 @@ impl Media {
             .read_until(b'\n', &mut header)
             .await
             .map_err(|_| unavailable())?;
+        if !header.ends_with(b"\n") {
+            if header.len() >= MAX_LINE {
+                return Err(unavailable().into());
+            }
+            return Ok(None);
+        }
         let reply: Reply = serde_json::from_slice(&header).map_err(|_| unavailable())?;
         let info = reply.decode()?;
         let source = Playback {
@@ -393,7 +434,7 @@ impl Media {
             input: Box::new(ReadOnlySource::new(source))
                 as Box<dyn songbird::input::core::io::MediaSource>,
         };
-        Ok((info, Input::Live(LiveInput::Raw(stream), None)))
+        Ok(Some((info, Input::Live(LiveInput::Raw(stream), None))))
     }
 }
 
@@ -517,10 +558,12 @@ mod tests {
             "http://127.0.0.1/private",
             "../join.mp3",
         ] {
-            let error = media.playlist(query).await.unwrap_err();
+            let error = media.tracks(query).await.unwrap_err();
             assert!(error.to_string().contains("public HTTP"));
         }
-        assert!(media.playlist("my way").await?.is_none());
+        let tracks = media.tracks("my way").await?;
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].webpage_url, "my way");
         assert!(
             media
                 .search(12, "https://youtu.be/_hogn0qkYrs")
@@ -587,9 +630,26 @@ pump(sys.stdout.buffer, Silence(), packet)"#,
     }
 
     #[tokio::test]
+    async fn worker_loss_replays_the_same_queue_request_on_a_fresh_process() -> Result<(), Error> {
+        let (media, mut messages) = test_media();
+        let mut request = std::pin::pin!(media.tracks("selected song"));
+        assert!(futures::poll!(&mut request).is_pending());
+        let Message::Call(_, _, reply) = messages.recv().await.unwrap() else {
+            panic!()
+        };
+        drop(messages);
+        drop(reply);
+        let tracks = timeout(Duration::from_secs(15), request).await??;
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].webpage_url, "selected song");
+        assert_eq!(media.requests.available_permits(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn cancellation_keeps_capacity_until_delivered() {
         let (media, mut messages) = test_media();
-        let request = media.playlist("song");
+        let request = media.tracks("song");
         {
             let mut request = std::pin::pin!(request);
             assert!(futures::poll!(&mut request).is_pending());

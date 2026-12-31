@@ -1,7 +1,11 @@
-use crate::{Error, serenity::AutocompleteChoice};
+use crate::{
+    Error,
+    serenity::{AutocompleteChoice, GuildId},
+};
 use sha2::{Digest, Sha256};
 use songbird::input::codecs::get_codec_registry;
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -29,15 +33,51 @@ struct Entry {
 
 #[derive(Default)]
 pub struct Library {
+    guild: Option<GuildId>,
     entries: Vec<Entry>,
+    // A duplicate mapping is ambiguous, not a reason to pick the first file.
+    videos: HashMap<String, Option<usize>>,
+}
+
+fn tagged_stem(stem: &str) -> Option<(&str, &str)> {
+    let (name, id) = stem.strip_suffix(']')?.rsplit_once(" [")?;
+    (!name.trim().is_empty()
+        && id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+    .then_some((name, id))
+}
+
+fn video_id(link: &str) -> Option<String> {
+    let url = reqwest::Url::parse(link).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
+        return None;
+    }
+    match url.host_str()? {
+        "youtu.be" => Some(url.path().strip_prefix('/')?.to_owned()),
+        "youtube.com" | "www.youtube.com" | "music.youtube.com" | "m.youtube.com" => {
+            if url.path() != "/watch" {
+                return Some(url.path().strip_prefix("/shorts/")?.to_owned());
+            }
+            let mut ids = url.query_pairs().filter(|(key, _)| key == "v");
+            let (_, id) = ids.next()?;
+            ids.next().is_none().then(|| id.into_owned())
+        }
+        _ => None,
+    }
 }
 
 impl Library {
-    pub async fn load(root: PathBuf) -> Result<Self, Error> {
-        tokio::task::spawn_blocking(move || Self::scan(root)).await?
+    pub async fn load(root: PathBuf, guild: GuildId) -> Result<Self, Error> {
+        tokio::task::spawn_blocking(move || Self::scan(root, guild)).await?
     }
 
-    fn scan(root: PathBuf) -> Result<Self, Error> {
+    fn scan(root: PathBuf, guild: GuildId) -> Result<Self, Error> {
         let root = std::path::absolute(root)?;
         #[cfg(windows)]
         if !matches!(root.components().next(), Some(std::path::Component::Prefix(p))
@@ -75,7 +115,22 @@ impl Library {
                 .cmp(&b.searchable)
                 .then_with(|| a.song.id.cmp(&b.song.id))
         });
-        Ok(Self { entries })
+        let mut videos = HashMap::new();
+        for (index, entry) in entries.iter().enumerate() {
+            if let Some(stem) = entry.song.path.file_stem().and_then(|s| s.to_str())
+                && let Some((_, id)) = tagged_stem(stem)
+            {
+                videos
+                    .entry(id.to_owned())
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(index));
+            }
+        }
+        Ok(Self {
+            guild: Some(guild),
+            entries,
+            videos,
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -95,23 +150,38 @@ impl Library {
             .map(|entry| &entry.song)
     }
 
-    pub fn search(&self, query: &str) -> Vec<AutocompleteChoice> {
+    pub fn search(&self, guild: GuildId, query: &str) -> Vec<AutocompleteChoice> {
+        if self.guild != Some(guild) {
+            return Vec::new();
+        }
         self.matches(query.trim())
             .take(25)
             .map(|song| AutocompleteChoice::new(choice_name(song), song.id.clone()))
             .collect()
     }
 
-    pub fn resolve(&self, query: &str) -> Option<&Song> {
+    pub fn resolve(&self, guild: GuildId, query: &str) -> Option<&Song> {
         let query = query.trim();
-        if query.is_empty() {
+        if self.guild != Some(guild) || query.is_empty() {
             return None;
         }
-        let mut matches = self.matches(query);
-        let song = matches.next()?;
+        let song = if query.contains("://") {
+            // A link must never match by title, artist or partial ID.
+            if self.videos.is_empty() {
+                return None;
+            }
+            let index = (*self.videos.get(&video_id(query)?)?)?;
+            &self.entries[index].song
+        } else {
+            let mut matches = self.matches(query);
+            let song = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            song
+        };
         // A queued ID must not silently select a different track or a new symlink.
-        (matches.next().is_none()
-            && unlinked_directory(song.path.parent()?)
+        (unlinked_directory(song.path.parent()?)
             && fs::symlink_metadata(&song.path).is_ok_and(|meta| meta.is_file() && !linked(&meta)))
         .then_some(song)
     }
@@ -188,7 +258,8 @@ fn probe(root: &Path, path: PathBuf) -> Option<Song> {
             })
     };
     let stem = path.file_stem()?.to_string_lossy();
-    let mut title = clean(tag(StandardTagKey::TrackTitle).unwrap_or(&stem));
+    let name = tagged_stem(&stem).map_or(stem.as_ref(), |(name, _)| name);
+    let mut title = clean(tag(StandardTagKey::TrackTitle).unwrap_or(name));
     if title.is_empty() {
         return None;
     }
@@ -264,19 +335,23 @@ mod tests {
         fs::write(root.join("other.txt"), &wav)?;
         #[cfg(unix)]
         std::os::unix::fs::symlink(root, root.join("album/loop"))?;
-        let first = Library::scan(root.to_owned())?;
+        let guild = GuildId::new(1);
+        let first = Library::scan(root.to_owned(), guild)?;
         assert_eq!(first.len(), 1);
-        let selected = first.resolve(" tRaCk ").unwrap();
+        let selected = first.resolve(guild, " tRaCk ").unwrap();
         assert_eq!(selected.duration, Some(1));
-        assert!(first.resolve("album/Track.WAV").is_none());
-        assert!(first.resolve("").is_none());
+        assert!(first.resolve(guild, "album/Track.WAV").is_none());
+        assert!(first.resolve(guild, "").is_none());
 
         fs::write(root.join("Track.wav"), &wav)?;
-        let second = Library::scan(root.to_owned())?;
-        assert!(second.resolve("Track").is_none());
-        assert_eq!(second.resolve(&selected.id).unwrap().path, selected.path);
+        let second = Library::scan(root.to_owned(), guild)?;
+        assert!(second.resolve(guild, "Track").is_none());
+        assert_eq!(
+            second.resolve(guild, &selected.id).unwrap().path,
+            selected.path
+        );
         fs::remove_file(&selected.path)?;
-        assert!(second.resolve(&selected.id).is_none());
+        assert!(second.resolve(guild, &selected.id).is_none());
         Ok(())
     }
 

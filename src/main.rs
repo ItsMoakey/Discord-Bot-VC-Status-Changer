@@ -258,8 +258,17 @@ async fn main() -> Result<(), Error> {
     let moderation = moderation::Moderation::new(&db).await?;
     let panels = panels::Panels::new(&db).await?;
     let library = match setting("MUSIC_LIBRARY") {
-        Some(root) if dev.is_some() => library::Library::load(root.into()).await?,
-        Some(_) => return Err("Set DEV_GUILD_ID before exposing a local music library".into()),
+        Some(root) => {
+            let guild = setting("MUSIC_LIBRARY_GUILD_ID")
+                .map(|s| s.parse::<GuildId>())
+                .transpose()?
+                .or(dev)
+                .ok_or("Set MUSIC_LIBRARY_GUILD_ID before exposing a local music library")?;
+            if dev.is_some_and(|id| id != guild) {
+                return Err("MUSIC_LIBRARY_GUILD_ID must match DEV_GUILD_ID in test mode".into());
+            }
+            library::Library::load(root.into(), guild).await?
+        }
         None => library::Library::default(),
     };
     info!(tracks = library.len(), "Loaded library");

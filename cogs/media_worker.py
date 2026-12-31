@@ -293,13 +293,11 @@ class Worker:
             interaction = SimpleNamespace(id=request["id"], user=SimpleNamespace(id=request["user"]))
             choices = await self.songs.choices(interaction, query)
             return [{"name": choice.name, "value": choice.value} for choice in choices]
-        if op == "recent":
-            recent = self.songs.recent.get(query)
-            return metadata({"title": recent[0], "duration": recent[1]}, query) if recent else None
-        if op == "playlist":
+        if op == "tracks":
             validate(query)
             if not audio.is_playlist_url(query):
-                return None
+                title, duration = self.songs.recent.get(query, (query, None))
+                return [metadata({"title": title, "duration": duration}, query)]
             _, entries = await _lookup(self.lookup_media, audio.extract_playlist, query)
             tracks = []
             for entry in entries[:audio.MAX_PLAYLIST]:

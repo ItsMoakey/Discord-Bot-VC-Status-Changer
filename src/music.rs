@@ -3,8 +3,9 @@ use crate::{
     media::Info,
     player::{Item, State},
     public, reply,
-    serenity::{AutocompleteChoice, ChannelId, CommandId, CreateEmbed},
+    serenity::{AutocompleteChoice, ChannelId, CommandId, CreateEmbed, GuildId},
     user_error,
+    webhooks::Post,
 };
 use rand::seq::SliceRandom;
 use std::sync::Arc;
@@ -12,6 +13,7 @@ use std::{
     collections::HashMap,
     time::{Duration, Instant},
 };
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug)]
@@ -77,7 +79,7 @@ async fn suggestions(ctx: Context<'_>, query: &str) -> Vec<AutocompleteChoice> {
     {
         return vec![];
     }
-    let mut choices = data.library.search(query);
+    let mut choices = data.library.search(guild, query);
     choices.truncate(10);
     if choices.len() < 10
         && !query.starts_with("local:")
@@ -116,11 +118,12 @@ async fn karaoke(
 
 async fn prepare(
     data: &Data,
+    guild: GuildId,
     query: &str,
     karaoke: bool,
     requester: &str,
 ) -> Result<Vec<Item>, Error> {
-    let song = data.library.resolve(query);
+    let song = data.library.resolve(guild, query);
     if song.is_none() && query.starts_with("local:") {
         return Err(rejected("Track not found in this library."));
     }
@@ -150,20 +153,103 @@ async fn prepare(
     if let Some(s) = song {
         return Ok(vec![make(Info {
             title: s.title.clone(),
-            webpage_url: s.id.clone(),
+            // Retain the requested URL in case its local copy disappears while queued.
+            webpage_url: if query.contains("://") {
+                query.to_owned()
+            } else {
+                s.id.clone()
+            },
             duration: s.duration,
             ..Default::default()
         })]);
     }
-    if let Some(list) = data.media.playlist(query).await? {
-        return Ok(list.into_iter().map(make).collect());
+    Ok(data
+        .media
+        .tracks(query)
+        .await?
+        .into_iter()
+        .map(make)
+        .collect())
+}
+
+// A slow webhook must not hold the room lock or delay voice and audio setup.
+async fn announce(ctx: Context<'_>, text: String) -> Result<Post, Error> {
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        ctx.data().webhooks.send(
+            ctx.serenity_context(),
+            ctx.channel_id(),
+            CreateEmbed::new().description(text),
+            vec![],
+        ),
+    )
+    .await
+    .map_err(|_| rejected("Discord took too long to post the playback update."))?
+}
+
+struct Queued {
+    message: String,
+    loading: Option<oneshot::Sender<Post>>,
+}
+
+impl Queued {
+    fn accept(
+        s: &mut State,
+        tracks: Vec<Item>,
+        channel: ChannelId,
+    ) -> (Self, Option<oneshot::Receiver<Post>>) {
+        let first = s.current.is_none() && s.queue.is_empty();
+        let title = if tracks.len() == 1 {
+            format!(
+                "**{}**",
+                tracks[0].info.title.chars().take(500).collect::<String>()
+            )
+        } else if tracks.len() == 50 {
+            "the first 50 playlist tracks".into()
+        } else {
+            format!("{} playlist tracks", tracks.len())
+        };
+        let label = if first { "Loading" } else { "Queued" };
+        let (loading, receiver) = if first {
+            let (tx, rx) = oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        s.text = Some(channel);
+        s.queue.extend(tracks);
+        (
+            Self {
+                message: format!("{label}: {title}"),
+                loading,
+            },
+            receiver,
+        )
     }
-    let info = data.media.recent(query).await?.unwrap_or_else(|| Info {
-        title: query.into(),
-        webpage_url: query.into(),
-        ..Default::default()
-    });
-    Ok(vec![make(info)])
+
+    async fn publish(self, ctx: Context<'_>) -> Result<(), Error> {
+        match announce(ctx, self.message).await {
+            Ok(post) => {
+                if let Some(notify) = self.loading
+                    && let Err(obsolete) = notify.send(post)
+                {
+                    let _ = ctx
+                        .data()
+                        .webhooks
+                        .delete(ctx.serenity_context(), &obsolete)
+                        .await;
+                }
+                dismiss(ctx).await;
+                Ok(())
+            }
+            Err(error) => {
+                drop(self.loading);
+                let reason = user_error(&error);
+                tracing::warn!(guild=?ctx.guild_id(), %reason, "Request queued without a playback announcement");
+                reply(ctx, format!("Request queued. I couldn't post the update. {reason} Use `/queue` to check playback.")).await
+            }
+        }
+    }
 }
 
 async fn request(ctx: Context<'_>, query: &str, karaoke: bool) -> Result<(), Error> {
@@ -227,18 +313,33 @@ async fn request(ctx: Context<'_>, query: &str, karaoke: bool) -> Result<(), Err
             s.loading = Some(token.clone());
         }
     }
-    let mut progress = None;
     let started = Instant::now();
-    let outcome:Result<Vec<Item>,Error>=async {
-        if karaoke {
-            progress=Some(data.webhooks.send(ctx.serenity_context(),ctx.channel_id(),CreateEmbed::new().description("Preparing the instrumental. This may take a few minutes."),vec![]).await?);
+    let preparation = async {
+        let work = prepare(data, guild, query, karaoke, &requester);
+        tokio::select! { biased;
+            _ = token.cancelled() => Ok(Vec::new()),
+            result = async {
+                if karaoke { work.await } else { tokio::time::timeout(player.timeout, work).await? }
+            } => result,
         }
-        let work=prepare(data,query,karaoke,&requester);
-        tokio::select!{biased;
-            _=token.cancelled()=>Ok(Vec::new()),
-            result=async {if karaoke{work.await}else{tokio::time::timeout(player.timeout,work).await?}}=>result,
+    };
+    let (outcome, progress) = tokio::join!(preparation, async {
+        if !karaoke {
+            return None;
         }
-    }.await;
+        match announce(
+            ctx,
+            "Preparing the instrumental. This may take a few minutes.".into(),
+        )
+        .await
+        {
+            Ok(post) => Some(post),
+            Err(error) => {
+                tracing::warn!(%guild, reason=%user_error(&error), "Couldn't post karaoke progress");
+                None
+            }
+        }
+    });
     let prepare_ms = started.elapsed().as_millis() as u64;
     match &outcome {
         Ok(tracks) if !tracks.is_empty() => {
@@ -259,7 +360,7 @@ async fn request(ctx: Context<'_>, query: &str, karaoke: bool) -> Result<(), Err
     if slot.as_ref().is_some_and(|t| Arc::ptr_eq(t, &token)) {
         *slot = None;
     }
-    let accepted: Result<(), Error> = async {
+    let accepted: Result<_, Error> = async {
         if token.is_cancelled() {
             return Err(rejected("Request cancelled."));
         }
@@ -279,37 +380,9 @@ async fn request(ctx: Context<'_>, query: &str, karaoke: bool) -> Result<(), Err
                 player.max_queue
             )));
         }
-        let first = s.current.is_none() && s.queue.is_empty();
-        let title = if tracks.len() == 1 {
-            format!(
-                "**{}**",
-                tracks[0].info.title.chars().take(500).collect::<String>()
-            )
-        } else if tracks.len() == 50 {
-            "the first 50 playlist tracks".into()
-        } else {
-            format!("{} playlist tracks", tracks.len())
-        };
-        let label = if first { "Loading" } else { "Queued" };
-        let post = data
-            .webhooks
-            .send(
-                ctx.serenity_context(),
-                ctx.channel_id(),
-                CreateEmbed::new().description(format!("{label}: {title}")),
-                vec![],
-            )
-            .await?;
-        s.text = Some(ctx.channel_id());
-        s.queue.extend(tracks);
-        room.wake(
-            &mut s,
-            ctx.serenity_context(),
-            data,
-            guild,
-            first.then_some(post),
-        );
-        Ok(())
+        let (queued, loading) = Queued::accept(&mut s, tracks, ctx.channel_id());
+        room.wake(&mut s, ctx.serenity_context(), data, guild, loading);
+        Ok(queued)
     }
     .await;
     let refresh = accepted.is_ok() && s.current.is_some();
@@ -322,30 +395,35 @@ async fn request(ctx: Context<'_>, query: &str, karaoke: bool) -> Result<(), Err
     }
     drop(s);
     drop(_order);
-    if let Some(post) = progress {
-        let text = if accepted.is_ok() {
-            "Karaoke ready."
-        } else {
-            "Karaoke not queued."
-        };
-        if let Err(e) = data
-            .webhooks
-            .edit(
-                ctx.serenity_context(),
-                &post,
-                CreateEmbed::new().description(text),
-                vec![],
-            )
-            .await
-        {
-            tracing::warn!(%e,"Couldn't finalize karaoke progress");
+    let progress_text = if accepted.is_ok() {
+        "Karaoke ready."
+    } else {
+        "Karaoke not queued."
+    };
+    let (result, ()) = tokio::join!(
+        async {
+            match accepted {
+                Ok(queued) => queued.publish(ctx).await,
+                Err(error) => reply(ctx, user_error(&error)).await,
+            }
+        },
+        async {
+            if let Some(post) = progress
+                && let Err(e) = data
+                    .webhooks
+                    .edit(
+                        ctx.serenity_context(),
+                        &post,
+                        CreateEmbed::new().description(progress_text),
+                        vec![],
+                    )
+                    .await
+            {
+                tracing::warn!(%e,"Couldn't finalize karaoke progress");
+            }
         }
-    }
-    if let Err(e) = accepted {
-        let reason = user_error(&e);
-        return reply(ctx, reason).await;
-    }
-    dismiss(ctx).await;
+    );
+    result?;
     if refresh {
         room.refresh(ctx.serenity_context(), data, guild, false, None)
             .await;
@@ -615,6 +693,36 @@ async fn lyrics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn abandoned_announcement_does_not_lose_or_reorder_requests() {
+        let mut state = State::default();
+        let item = |title: &str| Item {
+            info: Info {
+                title: title.to_owned(),
+                ..Default::default()
+            },
+            requester: "listener".to_owned(),
+            instrumental: None,
+        };
+        let channel = ChannelId::new(1);
+        let (pending, loading) = Queued::accept(&mut state, vec![item("first")], channel);
+        let (_, next_loading) =
+            Queued::accept(&mut state, vec![item("second"), item("third")], channel);
+        assert!(next_loading.is_none());
+        drop(pending);
+        assert!(loading.unwrap().await.is_err());
+        assert_eq!(
+            state
+                .queue
+                .iter()
+                .map(|item| item.info.title.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second", "third"]
+        );
+        assert!(state.skip());
+        assert_eq!(state.queue.front().unwrap().info.title, "second");
+    }
 
     #[test]
     fn moving_beyond_the_queue_keeps_every_recording_and_its_requester() {
