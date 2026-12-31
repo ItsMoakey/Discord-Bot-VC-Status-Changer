@@ -56,6 +56,7 @@ pub struct Active {
     pub(crate) karaoke: bool,
     pub lyrics: bool,
     pub handle: Option<TrackHandle>,
+    pub offset: u64,
     pub paused: bool,
     pub stop: CancellationToken,
 }
@@ -129,6 +130,7 @@ impl State {
             voice: self.voice,
             title: active.map(|a| a.info.title.clone()),
             duration: active.and_then(|a| a.info.duration),
+            elapsed: active.map_or(0, |a| a.offset),
             requester: active.map(|a| a.requester.clone()).unwrap_or_default(),
             paused: active.is_some_and(|a| a.paused),
             looping: self.looping,
@@ -465,6 +467,53 @@ async fn loading_post(pending: &mut Option<oneshot::Receiver<Post>>) -> Option<P
 }
 
 impl Room {
+    async fn panel_state(&self, tick: bool) -> Option<(ChannelId, Snapshot)> {
+        let (channel, mut snapshot, handle) = {
+            let s = self.state.lock().await;
+            let channel = s.text?;
+            let active = s.current.as_ref();
+            if tick && !active.is_some_and(|a| !a.paused && !a.stop.is_cancelled()) {
+                return None;
+            }
+            (channel, s.snapshot(), active.and_then(|a| a.handle.clone()))
+        };
+        if let Some(handle) = handle {
+            match handle.get_info().await {
+                Ok(state) => snapshot.elapsed += state.position.as_secs(),
+                Err(_) if tick => return None,
+                Err(_) => {}
+            }
+        } else if tick {
+            return None;
+        }
+        Some((channel, snapshot))
+    }
+
+    fn progress_ticks() -> tokio::time::Interval {
+        let period = Duration::from_secs(5);
+        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticks
+    }
+
+    async fn update_progress(&self, ctx: &serenity::Context, data: &Data, guild: GuildId) {
+        let mut ticks = Self::progress_ticks();
+        loop {
+            ticks.tick().await;
+            let Ok(_serial) = self.display.try_lock() else {
+                continue;
+            };
+            if let Some((channel, snapshot)) = self.panel_state(true).await
+                && let Err(error) = data
+                    .panels
+                    .progress(ctx, data, guild, channel, snapshot)
+                    .await
+            {
+                warn!(%guild, %error, "Couldn't update playback progress");
+            }
+        }
+    }
+
     pub async fn show(
         &self,
         ctx: &serenity::Context,
@@ -474,11 +523,7 @@ impl Room {
         first: Option<Post>,
     ) -> Result<(), Error> {
         let _serial = self.display.lock().await;
-        let (channel, snapshot) = {
-            let s = self.state.lock().await;
-            (s.text, s.snapshot())
-        };
-        if let Some(channel) = channel {
+        if let Some((channel, snapshot)) = self.panel_state(false).await {
             data.panels
                 .show(ctx, data, guild, channel, snapshot, fresh, first)
                 .await?;
@@ -615,6 +660,7 @@ impl Room {
                 karaoke,
                 lyrics: karaoke,
                 handle: None,
+                offset: 0,
                 paused: false,
                 stop: stop.clone(),
             });
@@ -707,6 +753,7 @@ impl Room {
                 };
                 active.info = item.info.clone();
                 active.handle = Some(handle.clone());
+                active.offset = offset;
                 active.paused = false;
                 let enabled = active.lyrics;
                 s.notice = std::mem::take(&mut notice);
@@ -729,6 +776,7 @@ impl Room {
                 let (played, error) = tokio::select! {biased;
                     _=stop.cancelled()=>{let _=handle.stop();break;},
                     result=end=>result.unwrap_or((0,true)),
+                    _ = self.update_progress(ctx, data, guild), if item.info.duration.unwrap_or(0) > 0 => unreachable!(),
                     _ = async {
                         self.prepare_next(data, guild, &handle, item.info.duration, offset, &mut preload).await;
                         std::future::pending::<()>().await
@@ -803,6 +851,14 @@ impl Room {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn progress_waits_before_editing() {
+        let start = tokio::time::Instant::now();
+        let mut ticks = Room::progress_ticks();
+        assert_eq!(ticks.period(), Duration::from_secs(5));
+        assert!(ticks.tick().await >= start + Duration::from_secs(5));
+    }
+
     #[test]
     fn preload_window_accounts_for_recovery_and_playback_position() {
         assert_eq!(
@@ -825,6 +881,7 @@ mod tests {
                 karaoke: false,
                 lyrics: false,
                 handle: None,
+                offset: 0,
                 paused: false,
                 stop: CancellationToken::new(),
             }),

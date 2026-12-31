@@ -136,6 +136,7 @@ mod tests {
             karaoke: true,
             lyrics: true,
             handle: None,
+            offset: 0,
             paused: false,
             stop: CancellationToken::new(),
         });

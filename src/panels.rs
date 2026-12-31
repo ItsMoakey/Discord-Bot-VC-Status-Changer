@@ -16,6 +16,7 @@ pub struct Snapshot {
     pub voice: Option<ChannelId>,
     pub title: Option<String>,
     pub duration: Option<u64>,
+    pub elapsed: u64,
     pub requester: String,
     pub paused: bool,
     pub looping: bool,
@@ -24,10 +25,7 @@ pub struct Snapshot {
     pub notice: String,
 }
 
-fn duration(seconds: Option<u64>) -> String {
-    let Some(seconds) = seconds.filter(|&s| s != 0) else {
-        return "live/unknown".into();
-    };
+fn duration(seconds: u64) -> String {
     let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
     if hours == 0 {
         format!("{minutes}:{seconds:02}")
@@ -47,6 +45,12 @@ pub fn controls() -> Vec<CreateActionRow> {
 }
 
 impl Snapshot {
+    fn for_guild(&self, ctx: &Context, guild: GuildId) -> CreateEmbed {
+        let server = ctx.cache.guild(guild);
+        let voice = self.voice.and_then(|id| server.as_ref()?.channels.get(&id));
+        self.embed(voice.map(|ch| ch.name.as_str()))
+    }
+
     fn embed(&self, voice_name: Option<&str>) -> CreateEmbed {
         let track = self.voice.and(self.title.as_deref());
         let status = match (self.voice, track) {
@@ -62,11 +66,31 @@ impl Snapshot {
         if let Some(title) = track {
             write!(
                 description,
-                "**{title}** [{}]\nRequested by {}",
-                duration(self.duration),
+                "**{title}**\nRequested by {}\n\n",
                 self.requester
             )
             .unwrap();
+            if let Some(total) = self.duration.filter(|&d| d > 0) {
+                let elapsed = self.elapsed.min(total);
+                let filled = (u128::from(elapsed) * 20 / u128::from(total)) as usize;
+                description.push('`');
+                for index in 0..=20 {
+                    description.push(match index.cmp(&filled) {
+                        std::cmp::Ordering::Less => '━',
+                        std::cmp::Ordering::Equal => '●',
+                        std::cmp::Ordering::Greater => '─',
+                    });
+                }
+                write!(
+                    description,
+                    "`\n`{} / {}`",
+                    duration(elapsed),
+                    duration(total)
+                )
+                .unwrap();
+            } else {
+                description.push_str("`LIVE / unknown duration`");
+            }
         } else {
             description.push_str("Use `/play` or `/karaoke` to add a song.");
         }
@@ -199,6 +223,22 @@ impl Panels {
         Ok(())
     }
 
+    pub async fn progress(
+        &self,
+        ctx: &Context,
+        data: &Data,
+        guild: GuildId,
+        channel: ChannelId,
+        state: Snapshot,
+    ) -> Result<(), Error> {
+        let _guard = self.lock(guild).await;
+        if let Some(post) = self.saved(guild).await?.filter(|p| p.channel == channel) {
+            let embed = state.for_guild(ctx, guild);
+            data.webhooks.edit(ctx, &post, embed, controls()).await?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn show(
         &self,
@@ -214,13 +254,7 @@ impl Panels {
         let previous = self.saved(guild).await?;
         let first = first.filter(|post| previous.is_none_or(|old| old.id != post.id));
         let posts = [previous, first];
-        let embed = || {
-            let server = ctx.cache.guild(guild);
-            let voice = state
-                .voice
-                .and_then(|id| server.as_ref()?.channels.get(&id));
-            state.embed(voice.map(|ch| ch.name.as_str()))
-        };
+        let embed = || state.for_guild(ctx, guild);
         let hooks = &data.webhooks;
         let mut edited = None;
         if !fresh {
@@ -329,6 +363,7 @@ mod tests {
             voice: Some(ChannelId::new(10)),
             title: Some("Track".into()),
             duration: Some(3605),
+            elapsed: 1803,
             requester: "Listener".into(),
             paused: true,
             looping: true,
@@ -340,8 +375,22 @@ mod tests {
         assert_eq!(paused["title"], "Playback · Paused");
         assert_eq!(
             paused["description"],
-            "**Track** [1:00:05]\nRequested by Listener"
+            "**Track**\nRequested by Listener\n\n`━━━━━━━━━━●──────────`\n`30:03 / 1:00:05`"
         );
+        state.paused = false;
+        for (total, elapsed, expected) in [
+            (Some(60), 0, "●────────────────────`\n`0:00 / 1:00"),
+            (Some(60), 62, "━━━━━━━━━━━━━━━━━━━━●`\n`1:00 / 1:00"),
+            (None, 15, "LIVE / unknown duration"),
+            (Some(0), 0, "LIVE / unknown duration"),
+        ] {
+            state.duration = total;
+            state.elapsed = elapsed;
+            let playing = serde_json::to_value(state.embed(None)).unwrap();
+            let text = playing["description"].as_str().unwrap();
+            println!("{text}");
+            assert!(text.contains(expected));
+        }
         state.voice = None;
         let disconnected = serde_json::to_value(state.embed(None)).unwrap();
         assert_eq!(disconnected["title"], "Playback · Disconnected");
