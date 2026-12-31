@@ -273,6 +273,13 @@ async fn main() -> Result<(), Error> {
     let options = poise::FrameworkOptions {
         commands,
         on_error: |error| Box::pin(on_error(error)),
+        pre_command: |ctx| {
+            Box::pin(async move {
+                if let Some(guild) = ctx.guild_id() {
+                    info!(%guild, command = ctx.command().name, "Command started");
+                }
+            })
+        },
         command_check: Some(|ctx| {
             Box::pin(async move { Ok(ctx.guild_id().is_some_and(|g| ctx.data().accepts(g))) })
         }),

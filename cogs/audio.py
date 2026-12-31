@@ -210,7 +210,14 @@ def first_packet(source: discord.AudioSource) -> bytes:
     return packet
 
 
+class StreamUnavailable(ValueError):
+    def __init__(self, status: int | None):
+        super().__init__("No playable stream was available.")
+        self.status = status
+
+
 async def open_stream(info: dict, lookup, *, offset: float = 0) -> tuple[discord.AudioSource, bytes]:
+    last_status = None
     async for fmt in stream_candidates(info, lookup):
         await asyncio.to_thread(validate_url, fmt["url"])
         options = stream_input_options(fmt)
@@ -236,6 +243,7 @@ async def open_stream(info: dict, lookup, *, offset: float = 0) -> tuple[discord
             stderr.seek(0)
             status = re.search(rb"(?:HTTP error|Server returned) ([45]\d\d)\b", stderr.read(8192))
             if status:
-                reason = f"HTTP {status[1].decode()}"
+                last_status = int(status[1])
+                reason = f"HTTP {last_status}"
             log.warning("No audio from format %s: %s", fmt.get("format_id"), reason)
-    raise ValueError("No playable stream was available.")
+    raise StreamUnavailable(last_status)

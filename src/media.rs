@@ -24,7 +24,9 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     time::timeout,
 };
+use tokio_util::sync::CancellationToken;
 
+const READ_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_LINE: usize = 1024 * 1024;
 const UNAVAILABLE: &str = "The media worker isn't available. Ask the bot owner to check RUST_MEDIA_PYTHON and the Python media dependencies.";
 const BUSY: &str = "Media is busy. Please try again shortly.";
@@ -351,7 +353,12 @@ impl Media {
         ))
     }
 
-    pub async fn stream(&self, query: &str, offset: u64) -> Result<(Info, Input), Error> {
+    pub async fn stream(
+        &self,
+        query: &str,
+        offset: u64,
+        stalled: CancellationToken,
+    ) -> Result<(Info, Input), Error> {
         let _slot = self.starting.acquire().await.map_err(|_| unavailable())?;
         let bytes = encode(0, json!({"query":query, "offset":offset}))?;
         let (mut child, mut stdin, stdout) = spawn(true)?;
@@ -376,7 +383,10 @@ impl Media {
         let reply: Reply = serde_json::from_slice(&header).map_err(|_| unavailable())?;
         let info = reply.decode()?;
         let source = Playback {
-            reader: AsyncAdapterStream::new(Box::new(Pipe(reader)), 64 * 1024),
+            reader: AsyncAdapterStream::new(
+                Box::new(Pipe::new(reader, stalled, READ_TIMEOUT)),
+                64 * 1024,
+            ),
             _stop: stop,
         };
         let stream = AudioStream {
@@ -400,19 +410,56 @@ impl Read for Playback {
     }
 }
 
-struct Pipe(BufReader<ChildStdout>);
+// Time only pending reads. A paused player can leave a full pipe untouched indefinitely.
+struct Pipe<R> {
+    reader: R,
+    stalled: CancellationToken,
+    limit: Duration,
+    deadline: Pin<Box<tokio::time::Sleep>>,
+    pending: bool,
+}
 
-impl AsyncRead for Pipe {
+impl<R> Pipe<R> {
+    fn new(reader: R, stalled: CancellationToken, limit: Duration) -> Self {
+        Self {
+            reader,
+            stalled,
+            limit,
+            deadline: Box::pin(tokio::time::sleep(limit)),
+            pending: false,
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for Pipe<R> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buf)
+        if self.stalled.is_cancelled() {
+            return Poll::Ready(Ok(()));
+        }
+        if let Poll::Ready(result) = Pin::new(&mut self.reader).poll_read(cx, buf) {
+            self.pending = false;
+            return Poll::Ready(result);
+        }
+        if !self.pending {
+            let deadline = tokio::time::Instant::now() + self.limit;
+            self.deadline.as_mut().reset(deadline);
+            self.pending = true;
+        }
+        if self.deadline.as_mut().poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        // EOF releases the synchronous Songbird reader. Mark even unknown-length
+        // streams as interrupted so the queue can recover instead of hanging.
+        self.stalled.cancel();
+        Poll::Ready(Ok(()))
     }
 }
 
-impl AsyncSeek for Pipe {
+impl<R> AsyncSeek for Pipe<R> {
     fn start_seek(self: Pin<&mut Self>, _: SeekFrom) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
@@ -423,7 +470,7 @@ impl AsyncSeek for Pipe {
 }
 
 #[poise::async_trait]
-impl AsyncMediaSource for Pipe {
+impl AsyncMediaSource for Pipe<BufReader<ChildStdout>> {
     fn is_seekable(&self) -> bool {
         false
     }
@@ -435,6 +482,32 @@ impl AsyncMediaSource for Pipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stalled_pipe_ends_but_pauses_and_clean_eof_are_not_failures() -> io::Result<()> {
+        let (mut writer, reader) = tokio::io::duplex(8);
+        let stalled = CancellationToken::new();
+        let mut pipe = Pipe::new(reader, stalled.clone(), Duration::from_millis(10));
+        writer.write_all(b"a").await?;
+        assert_eq!(pipe.read_u8().await?, b'a');
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        writer.write_all(b"b").await?;
+        assert_eq!(pipe.read_u8().await?, b'b');
+        assert!(!stalled.is_cancelled());
+        assert_eq!(
+            timeout(Duration::from_secs(1), pipe.read(&mut [0])).await??,
+            0
+        );
+        assert!(stalled.is_cancelled());
+        writer.write_all(b"c").await?;
+        assert_eq!(pipe.read(&mut [0]).await?, 0);
+
+        let normal = CancellationToken::new();
+        let mut pipe = Pipe::new(tokio::io::empty(), normal.clone(), READ_TIMEOUT);
+        assert_eq!(pipe.read(&mut [0]).await?, 0);
+        assert!(!normal.is_cancelled());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn worker_rejects_private_links_and_still_accepts_plain_queries() -> Result<(), Error> {

@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -28,16 +29,71 @@ class MediaError(Exception):
     """Only these messages and the karaoke helper's public errors may cross IPC."""
 
 
-def challenged(error: BaseException) -> bool:
+SIGN_IN = "YouTube requires sign-in for this recording. Use `/play` to choose another version or source."
+
+
+def challenged(error: BaseException | None) -> bool:
     return isinstance(error, DownloadError) and any(
         marker in str(error).lower() for marker in ("sign in to confirm", "youtube session unavailable")
     )
 
 
+def _status(error: Exception) -> int | None:
+    if isinstance(error, audio.StreamUnavailable):
+        return error.status
+    if isinstance(error, DownloadError):
+        match = re.search(r"\bHTTP Error ([45]\d\d)\b", str(error), re.IGNORECASE)
+        if match:
+            return int(match[1])
+    return None
+
+
+def _temporary(error: Exception) -> bool:
+    if isinstance(error, (TimeoutError, ConnectionResetError, ConnectionAbortedError)):
+        return True
+    if not isinstance(error, DownloadError) or challenged(error):
+        return False
+    status = _status(error)
+    if status:
+        return status in {408, 500, 502, 503, 504}
+    return any(marker in str(error).lower() for marker in (
+        "timed out", "connection reset by peer", "temporary failure in name resolution",
+        "remote end closed connection without response",
+    ))
+
+
+async def _lookup(lookup, function, query):
+    # Retry only initial lookups. Format refreshes already have their own budget.
+    try:
+        return await lookup(function, query)
+    except (DownloadError, OSError) as error:
+        if not _temporary(error):
+            raise
+    await asyncio.sleep(0.5)
+    return await lookup(function, query)
+
+
 def failure(error: Exception) -> str:
     if challenged(error) or challenged(error.__cause__):
-        return "YouTube needs sign-in verification for this recording. Try a different source or ask the bot owner to check the YouTube session."
+        return SIGN_IN
     if isinstance(error, MediaError):
+        return str(error)
+    status = _status(error)
+    if status == 429:
+        return "The provider is rate limiting requests. Wait before trying again."
+    if status in {401, 403, 404, 410, 451}:
+        return f"The provider refused or removed this recording (HTTP {status}). Choose another source."
+    if _temporary(error) or (status and status >= 500):
+        return "The media provider isn't responding. Try again shortly."
+    if isinstance(error, audio.StreamUnavailable):
+        return "The provider returned no playable audio. Choose another version or source."
+    if isinstance(error, DownloadError):
+        message = str(error).lower()
+        if any(marker in message for marker in ("video unavailable", "private video", "not available in your country")):
+            return "This recording is unavailable here. Choose another version or source."
+        if "requested format is not available" in message:
+            return "The provider has no supported audio format for this recording."
+    if isinstance(error, ValueError) and str(error) in {"No results found.", "No songs found in that playlist."}:
         return str(error)
     return "Couldn't load that song or playlist. Try a different search or source."
 
@@ -85,6 +141,30 @@ def pump(output, source, packet: bytes) -> None:
         packet = source.read()
 
 
+async def _open(query: str, offset: int):
+    validate(query)
+    info = await _lookup(asyncio.to_thread, audio.extract_info, query)
+    challenge = False
+
+    async def lookup(function, *args):
+        nonlocal challenge
+        try:
+            return await asyncio.to_thread(function, *args)
+        except DownloadError as error:
+            challenge |= challenged(error)
+            if challenge and not audio.YOUTUBE_COOKIE_FILE:
+                raise MediaError(SIGN_IN) from None
+            raise
+
+    try:
+        source, packet = await audio.open_stream(info, lookup, offset=offset)
+    except audio.StreamUnavailable:
+        if challenge:
+            raise MediaError(SIGN_IN) from None
+        raise
+    return info, source, packet
+
+
 async def stream(output, request: dict) -> None:
     task = asyncio.current_task()
     loop = asyncio.get_running_loop()
@@ -95,25 +175,11 @@ async def stream(output, request: dict) -> None:
             loop.call_soon_threadsafe(task.cancel)
 
     threading.Thread(target=disconnected, daemon=True).start()
-    challenge = False
-
-    async def lookup(function, *args):
-        nonlocal challenge
-        try:
-            return await asyncio.to_thread(function, *args)
-        except DownloadError as error:
-            challenge |= challenged(error)
-            raise
-
+    query = request["query"].strip()
     try:
-        query = request["query"].strip()
-        validate(query)
-        info = await lookup(audio.extract_info, query)
-        source, packet = await audio.open_stream(info, lookup, offset=request["offset"])
+        info, source, packet = await _open(query, request["offset"])
     except Exception as error:
-        if challenge:
-            error = MediaError("YouTube needs sign-in verification. Try another source or ask the bot owner to check the YouTube session.")
-        elif isinstance(error, audio.discord.ClientException):
+        if isinstance(error, audio.discord.ClientException):
             error = MediaError("Couldn't start FFmpeg. Ask the bot owner to check FFmpeg and libopus.")
         respond(output, request["id"], error=failure(error))
         return
@@ -234,7 +300,7 @@ class Worker:
             validate(query)
             if not audio.is_playlist_url(query):
                 return None
-            _, entries = await self.lookup_media(audio.extract_playlist, query)
+            _, entries = await _lookup(self.lookup_media, audio.extract_playlist, query)
             tracks = []
             for entry in entries[:audio.MAX_PLAYLIST]:
                 link = entry.get("webpage_url") or entry.get("url")

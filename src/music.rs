@@ -228,6 +228,7 @@ async fn request(ctx: Context<'_>, query: &str, karaoke: bool) -> Result<(), Err
         }
     }
     let mut progress = None;
+    let started = Instant::now();
     let outcome:Result<Vec<Item>,Error>=async {
         if karaoke {
             progress=Some(data.webhooks.send(ctx.serenity_context(),ctx.channel_id(),CreateEmbed::new().description("Preparing the instrumental. This may take a few minutes."),vec![]).await?);
@@ -238,6 +239,16 @@ async fn request(ctx: Context<'_>, query: &str, karaoke: bool) -> Result<(), Err
             result=async {if karaoke{work.await}else{tokio::time::timeout(player.timeout,work).await?}}=>result,
         }
     }.await;
+    let prepare_ms = started.elapsed().as_millis() as u64;
+    match &outcome {
+        Ok(tracks) if !tracks.is_empty() => {
+            tracing::info!(%guild, karaoke, prepare_ms, tracks=tracks.len(), "Request prepared")
+        }
+        Err(error) => {
+            tracing::warn!(%guild, karaoke, prepare_ms, reason=%user_error(error), "Request preparation failed")
+        }
+        _ => {}
+    }
     let mut s = room.state.lock().await;
     let slot = if karaoke {
         &mut s.preparing

@@ -196,7 +196,8 @@ impl Player {
         if let Some(token) = state.driver.take() {
             token.cancel();
         }
-        if let Some(token) = state.idle.take() {
+        let idle = state.idle.take();
+        if let Some(token) = &idle {
             token.cancel();
         }
         if let Some(active) = state.current.take() {
@@ -214,7 +215,11 @@ impl Player {
         state.voice = None;
         state.queue.clear();
         state.looping = false;
-        state.notice = reason.into();
+        // The disconnected panel already shows the status. Keep the last
+        // playback failure visible after the idle grace period expires.
+        if idle.is_none() || reason != "Disconnected" || state.notice.is_empty() {
+            state.notice = reason.into();
+        }
         if self.voice.get(guild).is_some() {
             let _ = self.voice.remove(guild).await;
         }
@@ -276,7 +281,8 @@ impl Player {
 
 struct End(oneshot::Sender<(u64, bool)>);
 // Songbird handlers may be called repeatedly. Consume only the first terminal event.
-struct Finished(std::sync::Mutex<Option<End>>);
+#[derive(Clone)]
+struct Finished(Arc<std::sync::Mutex<Option<End>>>);
 #[serenity::async_trait]
 impl EventHandler for Finished {
     async fn act(&self, event: &EventContext<'_>) -> Option<Event> {
@@ -293,19 +299,40 @@ impl EventHandler for Finished {
     }
 }
 
+struct Progress(GuildId);
+#[serenity::async_trait]
+impl EventHandler for Progress {
+    async fn act(&self, event: &EventContext<'_>) -> Option<Event> {
+        if let EventContext::Track(tracks) = event
+            && let Some((state, _)) = tracks.first()
+            && !state.position.is_zero()
+        {
+            info!(guild=%self.0, position_ms=state.position.as_millis() as u64, "Playback advancing");
+        }
+        Some(Event::Cancel)
+    }
+}
+
 async fn play(
     call: &Arc<Mutex<songbird::Call>>,
     input: Input,
+    guild: Option<GuildId>,
 ) -> (TrackHandle, oneshot::Receiver<(u64, bool)>) {
     let (tx, rx) = oneshot::channel();
     let mut track = Track::new(input);
-    track.events.add_event(
-        EventData::new(
-            Event::Track(TrackEvent::End),
-            Finished(std::sync::Mutex::new(Some(End(tx)))),
-        ),
-        Duration::ZERO,
-    );
+    let finished = Finished(Arc::new(std::sync::Mutex::new(Some(End(tx)))));
+    for event in [TrackEvent::End, TrackEvent::Error] {
+        track.events.add_event(
+            EventData::new(Event::Track(event), finished.clone()),
+            Duration::ZERO,
+        );
+    }
+    if let Some(guild) = guild {
+        track.events.add_event(
+            EventData::new(Event::Delayed(Duration::from_secs(1)), Progress(guild)),
+            Duration::ZERO,
+        );
+    }
     (call.lock().await.play_only(track), rx)
 }
 
@@ -323,13 +350,26 @@ async fn connect(
     };
     let call = manager.join(guild, channel).await?;
     if arriving && data.enabled(guild, "join_sound").await? && data.player.join_file.is_file() {
-        let (_, end) = play(&call, File::new(data.player.join_file.clone()).into()).await;
+        let (_, end) = play(&call, File::new(data.player.join_file.clone()).into(), None).await;
         let _ = end.await;
     }
     Ok(call)
 }
 
-async fn open(data: &Data, item: &Item, offset: u64) -> Result<(Info, Input), Error> {
+fn log_title(info: &Info) -> &str {
+    // Before resolution the title may just be a pasted, signed link or raw query.
+    if info.title == info.webpage_url || info.title.contains("://") || info.title.len() > 512 {
+        return "(unavailable)";
+    }
+    &info.title
+}
+
+async fn open(
+    data: &Data,
+    item: &Item,
+    offset: u64,
+    stalled: CancellationToken,
+) -> Result<(Info, Input), Error> {
     let url = &item.info.webpage_url;
     let (info, input) = if let Some(audio) = &item.instrumental {
         // Keep the cache lease alive until Songbird closes its file.
@@ -341,7 +381,7 @@ async fn open(data: &Data, item: &Item, offset: u64) -> Result<(Info, Input), Er
             .ok_or("Library track no longer available")?;
         (item.info.clone(), File::new(song.path.clone()).into())
     } else {
-        data.media.stream(url, offset).await?
+        data.media.stream(url, offset, stalled).await?
     };
     let ready = input
         .make_playable_async(codecs::get_codec_registry(), codecs::get_probe())
@@ -460,25 +500,41 @@ impl Room {
                     };
                     (voice, text)
                 };
+                let started = Instant::now();
+                let stalled = CancellationToken::new();
                 let setup = async {
-                    tokio::try_join!(connect(data, guild, voice), open(data, &item, offset))
+                    tokio::try_join!(
+                        async { connect(data, guild, voice).await.map_err(|e| ("voice", e)) },
+                        async {
+                            open(data, &item, offset, stalled.clone())
+                                .await
+                                .map_err(|e| ("audio", e))
+                        }
+                    )
                 };
                 let result = tokio::select! {biased;
                     _=stop.cancelled()=>break,
                     res=tokio::time::timeout(data.player.timeout,setup)=>res,
                 };
+                let setup_ms = started.elapsed().as_millis() as u64;
                 let (call, (info, input)) = match result {
                     Ok(Ok(v)) => v,
                     failed => {
-                        let reason = match failed {
-                            Ok(Err(e)) => {
-                                warn!(%guild,%e,"Playback startup failed");
-                                crate::user_error(&e)
-                            }
-                            _ => "Playback startup timed out.".into(),
+                        let (stage, reason) = match failed {
+                            Ok(Err(("voice", _))) => ("voice", "Couldn't connect to the voice channel. Check Connect and Speak permissions.".to_string()),
+                            Ok(Err((stage, e))) if e.is::<crate::media::MediaError>() => (stage, crate::user_error(&e)),
+                            Ok(Err((stage, _))) => (stage, "Couldn't open or decode the audio.".into()),
+                            _ => ("timeout", "Playback startup timed out.".into()),
                         };
-                        notice =
-                            format!("Couldn't play **{}**. {reason} Skipping.", item.info.title);
+                        warn!(%guild, title=?log_title(&item.info), stage, setup_ms, offset, %reason, "Playback startup failed");
+                        notice = if item.info.title.contains("://") {
+                            format!("Couldn't play that link. {reason} Skipping.")
+                        } else {
+                            format!(
+                                "Couldn't play **{}**. {reason} Skipping.",
+                                item.info.title.chars().take(200).collect::<String>()
+                            )
+                        };
                         self.state.lock().await.looping = false;
                         break;
                     }
@@ -487,7 +543,8 @@ impl Room {
                     break;
                 }
                 item.info = info;
-                let (handle, end) = play(&call, input).await;
+                let (handle, end) = play(&call, input, Some(guild)).await;
+                info!(%guild, title=?log_title(&item.info), setup_ms, offset, karaoke, "Audio ready");
                 let mut s = self.state.lock().await;
                 let Some(active) = s.current.as_mut() else {
                     let _ = handle.stop();
@@ -517,7 +574,9 @@ impl Room {
                     result=end=>result.unwrap_or((0,true)),
                 };
                 let elapsed = offset + played;
-                let interrupted = error || item.info.duration.is_some_and(|d| elapsed + 2 < d);
+                let stalled = stalled.is_cancelled();
+                let interrupted =
+                    stalled || error || item.info.duration.is_some_and(|d| elapsed + 2 < d);
                 let mut s = self.state.lock().await;
                 let Some(active) = s.current.as_mut() else {
                     return;
@@ -528,7 +587,13 @@ impl Room {
                 }
                 fresh = false;
                 if interrupted {
-                    if !retried && !karaoke && !item.info.webpage_url.starts_with("local:") {
+                    // Never rerun a free-text search to recover a dropped recording.
+                    let url = &item.info.webpage_url;
+                    let retry = !retried
+                        && !karaoke
+                        && (url.starts_with("https://") || url.starts_with("http://"));
+                    warn!(%guild, title=?log_title(&item.info), elapsed, stalled, error, retry, "Playback interrupted");
+                    if retry {
                         offset = elapsed;
                         retried = true;
                         continue;
@@ -537,6 +602,7 @@ impl Room {
                     notice = "Playback was interrupted. Skipping.".into();
                     break;
                 }
+                info!(%guild, title=?log_title(&item.info), elapsed, "Playback finished");
                 if !s.looping {
                     break;
                 }
@@ -564,6 +630,20 @@ impl Room {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn playback_logs_exclude_unresolved_queries_and_signed_links() {
+        let mut info = Info {
+            title: "private query".into(),
+            webpage_url: "private query".into(),
+            ..Default::default()
+        };
+        assert!(!log_title(&info).contains("private"));
+        info.title = "https://example.org/audio?signature=secret".into();
+        assert!(!log_title(&info).contains("secret"));
+        info.title = "Selected recording".into();
+        assert_eq!(log_title(&info), "Selected recording");
+    }
+
     #[test]
     fn disabling_music_leaves_karaoke_preparation_skippable() {
         let music = Arc::new(CancellationToken::new());

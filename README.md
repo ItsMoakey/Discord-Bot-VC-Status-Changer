@@ -11,6 +11,8 @@ The Rust bot uses Serenity and Poise for Discord, Songbird for voice, and SQLite
 
 The Rust player shows the current recording, requester and queue status. **Show commands** opens a private guide with clickable slash commands. Use `/controls` to move the player, `/lyrics` to toggle lyrics, and `/lyrics action:live`, `full`, `previous` or `next` to change the view. All playback actions use commands. The private `/features` settings panel still has admin toggles.
 
+Temporary search and playlist lookup failures get one retry within the startup deadline. If a stream stops sending audio for 15 seconds, the player tries to resume the same recording once, then moves on. It won't substitute a different recording if the provider requires sign-in. Use `/play` to pick another version. The server logs show command names, resolved titles, startup times, playback progress and failure reasons.
+
 ### Python version and shared features
 
 For the bot hosted by ItsMoakey: [Terms of Service](https://bot.itsmoakey.net/terms.html) and [Privacy Policy](https://bot.itsmoakey.net/privacy.html). The static pages are in `site/vc-status-bot/`.
