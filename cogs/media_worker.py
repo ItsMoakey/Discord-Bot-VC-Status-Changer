@@ -115,8 +115,11 @@ def metadata(info: dict, link: str) -> dict:
     }
 
 
-def respond(output, request_id: int, *, result=None, error=None) -> None:
-    line = json.dumps({"id": request_id, "result": result, "error": error},
+def respond(output, request_id: int, *, result=None, error=None, timings=None) -> None:
+    response = {"id": request_id, "result": result, "error": error}
+    if timings is not None:
+        response.update(timings)
+    line = json.dumps(response,
                       ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
     if len(line) >= MAX_LINE:
         raise MediaError("The media provider returned too much data. Try another source.")
@@ -138,15 +141,17 @@ def pump(output, source, packet: bytes) -> None:
         packet = source.read()
 
 
-async def _open(query: str, offset: int):
+async def _open(query: str, offset: int, timings=None):
     validate(query)
-    info = await _lookup(asyncio.to_thread, audio.extract_info, query)
+    with audio.startup_timer(timings, "provider_ms"):
+        info = await _lookup(asyncio.to_thread, audio.extract_info, query)
     challenge = False
 
     async def lookup(function, *args):
         nonlocal challenge
         try:
-            return await asyncio.to_thread(function, *args)
+            with audio.startup_timer(timings, "provider_ms"):
+                return await asyncio.to_thread(function, *args)
         except DownloadError as error:
             challenge |= challenged(error)
             if challenge and not audio.YOUTUBE_COOKIE_FILE:
@@ -154,7 +159,7 @@ async def _open(query: str, offset: int):
             raise
 
     try:
-        source, packet = await audio.open_stream(info, lookup, offset=offset)
+        source, packet = await audio.open_stream(info, lookup, offset=offset, timings=timings)
     except audio.StreamUnavailable:
         if challenge:
             raise MediaError(SIGN_IN) from None
@@ -173,15 +178,16 @@ async def stream(output, request: dict) -> None:
 
     threading.Thread(target=disconnected, daemon=True).start()
     query = request["query"].strip()
+    timings = {"provider_ms": 0, "ffmpeg_ms": 0}
     try:
-        info, source, packet = await _open(query, request["offset"])
+        info, source, packet = await _open(query, request["offset"], timings)
     except Exception as error:
         if isinstance(error, audio.discord.ClientException):
             error = MediaError("Couldn't start FFmpeg. Ask the bot owner to check FFmpeg and libopus.")
-        respond(output, request["id"], error=failure(error))
+        respond(output, request["id"], error=failure(error), timings=timings)
         return
     try:
-        respond(output, request["id"], result=metadata(info, info.get("webpage_url") or query))
+        respond(output, request["id"], result=metadata(info, info.get("webpage_url") or query), timings=timings)
         await asyncio.to_thread(pump, output, source, packet)
     finally:
         source.cleanup()
@@ -295,7 +301,10 @@ def main() -> None:
     sys.stdout = sys.stderr
     logging.disable(logging.CRITICAL)
     if sys.argv[1:] == ["stream"]:
-        request = json.loads(sys.stdin.buffer.readline(MAX_LINE + 1))
+        line = sys.stdin.buffer.readline(MAX_LINE + 1)
+        if not line:
+            return
+        request = json.loads(line)
         try:
             asyncio.run(stream(output, request))
         except (asyncio.CancelledError, BrokenPipeError):

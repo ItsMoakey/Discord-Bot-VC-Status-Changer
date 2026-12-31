@@ -79,15 +79,19 @@ async fn suggestions(ctx: Context<'_>, query: &str) -> Vec<AutocompleteChoice> {
     {
         return vec![];
     }
-    match tokio::time::timeout(
+    let started = Instant::now();
+    let (choices, outcome) = match tokio::time::timeout(
         Duration::from_millis(2300),
         data.media.search(ctx.author().id.get(), query),
     )
     .await
     {
-        Ok(Ok(choices)) => choices,
-        _ => Vec::new(),
-    }
+        Ok(Ok(choices)) => (choices, "ok"),
+        Ok(Err(_)) => (Vec::new(), "worker_error"),
+        Err(_) => (Vec::new(), "timeout"),
+    };
+    tracing::info!(%guild, outcome, results=choices.len(), autocomplete_us=started.elapsed().as_micros() as u64, "Autocomplete completed");
+    choices
 }
 
 /// Play or queue music from a search, song link or playlist.
@@ -124,6 +128,7 @@ async fn prepare(
             info,
             requester: requester.into(),
             instrumental: Some(audio),
+            restored_karaoke: false,
         }]);
     }
     Ok(data
@@ -135,6 +140,7 @@ async fn prepare(
             info,
             requester: requester.into(),
             instrumental: None,
+            restored_karaoke: false,
         })
         .collect())
 }
@@ -233,7 +239,7 @@ async fn request(ctx: Context<'_>, query: &str, karaoke: bool) -> Result<(), Err
     if query.is_empty() {
         return reply(ctx, "Enter a song name or a public link.").await;
     }
-    ctx.defer_ephemeral().await?;
+    crate::defer(ctx).await?;
     let Some(channel) = voice(ctx) else {
         return reply(ctx, "Join a voice channel first.").await;
     };
@@ -251,7 +257,9 @@ async fn request(ctx: Context<'_>, query: &str, karaoke: bool) -> Result<(), Err
     let token = Arc::new(CancellationToken::new());
     {
         let mut s = room.state.lock().await;
-        let denied = if s.voice.is_some_and(|c| c != channel) {
+        let denied = if s.saved() {
+            Some("There's a saved queue. Use `/resume` to play it or `/leave` to clear it first.")
+        } else if s.voice.is_some_and(|c| c != channel) {
             Some("Join my voice channel first.")
         } else if s.queue.len() >= player.max_queue {
             Some("The queue is full.")
@@ -348,6 +356,7 @@ async fn request(ctx: Context<'_>, query: &str, karaoke: bool) -> Result<(), Err
             )));
         }
         let (queued, loading) = Queued::accept(&mut s, tracks, ctx.channel_id());
+        s.persist(data, guild).await;
         room.wake(&mut s, ctx.serenity_context(), data, guild, loading);
         Ok(queued)
     }
@@ -444,6 +453,10 @@ fn listing(s: &State, now: bool) -> String {
             lines.push(url.clone());
         }
     }
+    if s.saved() {
+        lines
+            .push("Saved queue. Join voice and use `/resume` to play or `/leave` to clear.".into());
+    }
     if !now {
         for (i, item) in s.queue.iter().take(10).enumerate() {
             lines.push(format!("{}. {}", i + 1, description(&item.info)));
@@ -468,6 +481,9 @@ fn move_track(state: &mut State, position: usize, to: usize) -> Option<String> {
     let index = to.saturating_sub(1).min(state.queue.len());
     let text = format!("Moved **{}** to position {}.", song.info.title, index + 1);
     state.queue.insert(index, song);
+    if position == 1 || index == 0 {
+        state.invalidate_preload();
+    }
     Some(text)
 }
 
@@ -478,7 +494,7 @@ async fn control(ctx: Context<'_>, action: Action) -> Result<(), Error> {
     if !data.enabled(guild, "music").await? && !data.enabled(guild, "karaoke").await? {
         return reply(ctx, "Music and karaoke are disabled here.").await;
     }
-    ctx.defer_ephemeral().await?;
+    crate::defer(ctx).await?;
     let room = data.player.room(guild).await;
     let mut s = room.state.lock().await;
     match action {
@@ -496,6 +512,31 @@ async fn control(ctx: Context<'_>, action: Action) -> Result<(), Error> {
         }
         _ => {}
     }
+    if s.saved() {
+        let Some(channel) = voice(ctx) else {
+            drop(s);
+            return reply(ctx, "Join a voice channel first.").await;
+        };
+        match action {
+            Action::Resume => {
+                s.voice = Some(channel);
+                s.text = Some(ctx.channel_id());
+                room.wake(&mut s, discord, data, guild, None);
+                drop(s);
+                return reply(ctx, "Starting the saved queue from the first song.").await;
+            }
+            Action::Leave => {
+                s.queue.clear();
+                s.persist(data, guild).await;
+                drop(s);
+                return reply(ctx, "Cleared the saved queue.").await;
+            }
+            _ => {
+                drop(s);
+                return reply(ctx, "Use `/resume` to start the saved queue first.").await;
+            }
+        }
+    }
     if s.voice.is_none() || s.voice != voice(ctx) {
         drop(s);
         return reply(ctx, "Join my voice channel before changing playback.").await;
@@ -510,6 +551,7 @@ async fn control(ctx: Context<'_>, action: Action) -> Result<(), Error> {
         }
         Action::Skip => (
             if s.skip() {
+                s.persist(data, guild).await;
                 "Skipped."
             } else {
                 "Nothing is playing."
@@ -529,6 +571,9 @@ async fn control(ctx: Context<'_>, action: Action) -> Result<(), Error> {
                     handle.play()?;
                 }
                 active.paused = pause;
+                if pause {
+                    s.invalidate_preload();
+                }
                 (if pause { "Paused." } else { "Resumed." }.to_owned(), false)
             } else {
                 (
@@ -544,6 +589,7 @@ async fn control(ctx: Context<'_>, action: Action) -> Result<(), Error> {
         }
         Action::Repeat => {
             s.looping = !s.looping;
+            s.invalidate_preload();
             (
                 format!("Loop is now **{}**.", if s.looping { "on" } else { "off" }),
                 true,
@@ -551,10 +597,15 @@ async fn control(ctx: Context<'_>, action: Action) -> Result<(), Error> {
         }
         Action::Shuffle => {
             s.queue.make_contiguous().shuffle(&mut rand::rng());
+            s.invalidate_preload();
+            s.persist(data, guild).await;
             ("Queue shuffled.".into(), true)
         }
         Action::Move(from, to) => match move_track(&mut s, from, to) {
-            Some(t) => (t, true),
+            Some(t) => {
+                s.persist(data, guild).await;
+                (t, true)
+            }
             None => (format!("There's no song at position {from}."), false),
         },
         Action::Lyrics(view) => {
@@ -614,7 +665,12 @@ playback_command!(
 );
 playback_command!(nowplaying, "nowplaying", "Show the current song.", Now);
 playback_command!(pause, "pause", "Pause playback.", Pause);
-playback_command!(resume, "resume", "Resume playback.", Resume);
+playback_command!(
+    resume,
+    "resume",
+    "Resume playback or start the saved queue after a restart.",
+    Resume
+);
 playback_command!(
     skip,
     "skip",
@@ -671,6 +727,7 @@ mod tests {
             },
             requester: "listener".to_owned(),
             instrumental: None,
+            restored_karaoke: false,
         };
         let channel = ChannelId::new(1);
         let (pending, loading) = Queued::accept(&mut state, vec![item("first")], channel);
@@ -703,6 +760,7 @@ mod tests {
                 },
                 requester: format!("from {url}"),
                 instrumental: None,
+                restored_karaoke: false,
             });
         }
         assert!(move_track(&mut state, 4, 1).is_none());

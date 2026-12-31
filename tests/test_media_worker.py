@@ -1,13 +1,69 @@
 import asyncio
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call, patch
 
 from yt_dlp.utils import DownloadError
 
-from cogs import audio, media_worker as worker
+from cogs import audio, media_worker as worker, song_search
+
+
+class SearchCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.songs = song_search.SongSearch()
+        self.addCleanup(self.songs.close)
+        self.rows = [dict(title="Song", artists=[dict(name="Artist")], duration_seconds=90, videoId="AAAAAAAAAAA")]
+
+    async def choices(self, number, query):
+        request = SimpleNamespace(id=number, user=SimpleNamespace(id=7))
+        return await self.songs.choices(request, query)
+
+    async def test_hit_skips_debounce_and_supersedes_an_older_request(self):
+        with (patch.object(song_search, "_search", return_value=self.rows) as search,
+              patch.object(asyncio, "sleep", new_callable=AsyncMock) as debounce):
+            first, = await self.choices(1, "Song")
+            entered = asyncio.Event()
+            release = asyncio.Event()
+
+            async def pause(_):
+                entered.set()
+                await release.wait()
+
+            debounce.side_effect = pause
+            older = asyncio.create_task(self.choices(2, "different"))
+            await entered.wait()
+            release.set()
+            cached, = await self.choices(3, " song ")
+            self.assertEqual(await older, [])
+            self.assertEqual(cached.value, first.value)
+            self.assertEqual(self.songs.recent[cached.value], ("Song - Artist", 90))
+            self.assertEqual(debounce.await_count, 2)
+            search.assert_called_once_with("Song")
+
+    async def test_expiry_and_capacity_force_new_searches(self):
+        with (patch.object(song_search, "_search", return_value=self.rows) as search,
+              patch.object(song_search, "monotonic", return_value=0) as clock,
+              patch.object(song_search, "CACHE_LIMIT", 2),
+              patch.object(asyncio, "sleep", new_callable=AsyncMock)):
+            for number, query in enumerate(("one", "two", "one", "three", "two")):
+                await self.choices(number, query)
+            clock.return_value = song_search.CACHE_SECONDS
+            await self.choices(5, "two")
+            self.assertEqual(search.call_args_list, [call(q) for q in ("one", "two", "three", "two", "two")])
 
 
 class MediaRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_provider_and_first_packet_times_are_separate(self):
+        timings = {"provider_ms": 0, "ffmpeg_ms": 0}
+        source = Mock()
+        source.read.return_value = b"packet"
+        with (patch.object(audio, "extract_info", return_value={"url": "https://example.org/?signature=secret"}),
+              patch.object(audio, "validate_url"),
+              patch.object(audio.discord, "FFmpegOpusAudio", return_value=source),
+              patch.object(audio, "perf_counter_ns", side_effect=[0, 12_000_000, 15_000_000, 22_000_000])):
+            await worker._open("song", 0, timings)
+        self.assertEqual(timings, {"provider_ms": 12, "ffmpeg_ms": 7})
+
     async def test_temporary_failure_retries_same_recording_and_offset(self):
         url = "https://example.org/recording"
         info = {"webpage_url": url}

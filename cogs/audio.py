@@ -6,7 +6,9 @@ import os
 import re
 import shlex
 import tempfile
+from contextlib import contextmanager
 from http.cookiejar import MozillaCookieJar
+from time import perf_counter_ns
 from urllib.parse import parse_qsl, urlencode, urlparse
 
 import discord
@@ -216,7 +218,19 @@ class StreamUnavailable(ValueError):
         self.status = status
 
 
-async def open_stream(info: dict, lookup, *, offset: float = 0) -> tuple[discord.AudioSource, bytes]:
+@contextmanager
+def startup_timer(timings, stage):
+    if timings is None:
+        yield
+        return
+    start = perf_counter_ns()
+    try:
+        yield
+    finally:
+        timings[stage] += (perf_counter_ns() - start) // 1_000_000
+
+
+async def open_stream(info: dict, lookup, *, offset: float = 0, timings=None) -> tuple[discord.AudioSource, bytes]:
     last_status = None
     async for fmt in stream_candidates(info, lookup):
         await asyncio.to_thread(validate_url, fmt["url"])
@@ -224,7 +238,7 @@ async def open_stream(info: dict, lookup, *, offset: float = 0) -> tuple[discord
         if offset:
             options.extend(["-ss", str(offset)])
         # FFmpeg includes signed URLs in errors. Only log a status code or a fixed reason.
-        with tempfile.TemporaryFile() as stderr:
+        with tempfile.TemporaryFile() as stderr, startup_timer(timings, "ffmpeg_ms"):
             source = discord.FFmpegOpusAudio(
                 fmt["url"], before_options=shlex.join(options),
                 options="-loglevel error -vn -frame_duration 20 -page_duration 100000", stderr=stderr,

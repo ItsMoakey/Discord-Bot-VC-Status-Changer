@@ -7,7 +7,11 @@ The Rust bot uses Serenity and Poise for Discord, Songbird for voice, and SQLite
 1. Install stable Rust, CMake, a C/C++ compiler, Python 3.11 or newer and FFmpeg with libopus. Install `requirements.txt` and the karaoke backend you want as described below.
 2. Use a separate Discord application for testing. Enable the same intents and permissions as the Python version. Put its token in `RUST_DISCORD_TOKEN`, set `DEV_GUILD_ID` to your test server and set `RUST_MEDIA_PYTHON` to the Python executable with the dependencies installed. Without `DEV_GUILD_ID`, commands register globally, except for the slowmode allowlist. Don't run two gateways with the same token.
 3. From the repository root run `cargo test --locked` and `cargo run --locked --release`. Use the same outbound network restrictions as for the Python deployment.
-4. On first start, Rust imports the configured JSON settings, VC emojis, slowmode assignments and playback panel references into `market-pliers.sqlite3` (`RUST_DATABASE`). It doesn't write changes back to Python's JSON files. Use a separate database for testing. Queues and temporary karaoke audio aren't restored after restart.
+4. On first start, Rust imports the configured JSON settings, VC emojis, slowmode assignments and playback panel references into `market-pliers.sqlite3` (`RUST_DATABASE`). It doesn't write changes back to Python's JSON files. Use a separate database for testing.
+
+The Rust bot saves the current track and queue in SQLite, including requester names and source references, not audio. After a restart, use `/queue` to review the saved songs. Join voice and use `/resume` to restart the interrupted song from the beginning, or `/leave` to clear the queue. The bot won't rejoin on its own. Karaoke instrumentals are prepared again as needed.
+
+Autocomplete keeps up to 48 recent searches in memory for 30 seconds. For songs with a known length, the bot can start preparing the next track eight seconds before the end. Server logs time command acknowledgements, autocomplete, voice connections, media lookups and audio startup separately.
 
 The Rust player shows the current recording, requester and queue status. **Show commands** opens a private guide with clickable slash commands. Use `/controls` to move the player, `/lyrics` to toggle lyrics, and `/lyrics action:live`, `full`, `previous` or `next` to change the view. All playback actions use commands. The private `/features` settings panel still has admin toggles.
 

@@ -119,7 +119,9 @@ fn worker_command() -> Command {
     cmd
 }
 
-fn spawn(stream: bool) -> Result<(Child, ChildStdin, ChildStdout), MediaError> {
+type Process = (Child, ChildStdin, ChildStdout);
+
+fn spawn(stream: bool) -> Result<Process, MediaError> {
     let mut cmd = worker_command();
     if stream {
         cmd.arg("stream");
@@ -246,11 +248,47 @@ impl AsRef<Path> for Instrumental {
     }
 }
 
+// A standby imports the Python modules, then waits for its only request. The
+// task owns the process until checkout, so expiry can't kill a playing track.
+type Standby = oneshot::Sender<oneshot::Sender<Process>>;
+
+fn standby(lifetime: Duration) -> Standby {
+    let (send, receive) = oneshot::channel::<oneshot::Sender<Process>>();
+    tokio::spawn(async move {
+        let Ok((mut child, stdin, stdout)) = spawn(true) else {
+            return;
+        };
+        tokio::select! {
+            _ = child.wait() => return,
+            result = timeout(lifetime, receive) => {
+                if let Ok(Ok(checkout)) = result {
+                    let _ = checkout.send((child, stdin, stdout));
+                    return;
+                }
+            }
+        }
+        drop(stdin);
+        reap(child).await;
+    });
+    send
+}
+
+const STANDBY_LIFETIME: Duration = Duration::from_secs(300);
+
+#[derive(Deserialize)]
+struct StreamReply {
+    #[serde(flatten)]
+    reply: Reply,
+    provider_ms: u64,
+    ffmpeg_ms: u64,
+}
+
 pub struct Media {
     worker: Mutex<Sender>,
     next_id: AtomicU64,
     requests: Arc<Semaphore>,
     starting: Semaphore,
+    spare: Mutex<Option<Standby>>,
 }
 
 impl Media {
@@ -260,6 +298,7 @@ impl Media {
             next_id: AtomicU64::new(1),
             requests: Arc::new(Semaphore::new(64)),
             starting: Semaphore::new(4),
+            spare: Mutex::new(Some(standby(STANDBY_LIFETIME))),
         };
         timeout(
             Duration::from_secs(15),
@@ -322,16 +361,27 @@ impl Media {
         Ok(data)
     }
 
+    fn warm_stream(&self) {
+        let mut spare = self.spare.lock().unwrap();
+        if spare.as_ref().is_none_or(Standby::is_closed) {
+            *spare = Some(standby(STANDBY_LIFETIME));
+        }
+    }
+
     pub async fn search(
         &self,
         user: u64,
         query: &str,
     ) -> Result<Vec<serenity::AutocompleteChoice>, Error> {
+        if query.trim().len() >= 2 {
+            self.warm_stream();
+        }
         self.call(json!({"op": "search", "user": user, "query":query}))
             .await
     }
 
     pub async fn tracks(&self, query: &str) -> Result<Vec<Info>, Error> {
+        self.warm_stream();
         self.call(json!({"op": "tracks", "query":query})).await
     }
 
@@ -365,23 +415,37 @@ impl Media {
     ) -> Result<(Info, Input), Error> {
         let _slot = self.starting.acquire().await.map_err(|_| unavailable())?;
         let bytes = encode(0, &mut json!({"query":query, "offset":offset}))?;
-        if let Some(stream) = Self::stream_once(&bytes, stalled.clone()).await? {
+        let spare = self.spare.lock().unwrap().take();
+        let warmed = match spare {
+            Some(sender) if !sender.is_closed() => {
+                let (checkout, process) = oneshot::channel();
+                let _ = sender.send(checkout);
+                process.await.ok()
+            }
+            _ => None,
+        };
+        let worker = match warmed {
+            Some(worker) => worker,
+            None => spawn(true)?,
+        };
+        self.warm_stream();
+        if let Some(stream) = Self::stream_once(worker, &bytes, stalled.clone()).await? {
             return Ok(stream);
         }
         tracing::warn!(
             offset,
             "Stream worker exited before audio setup, retrying once"
         );
-        Self::stream_once(&bytes, stalled)
+        Self::stream_once(spawn(true)?, &bytes, stalled)
             .await?
             .ok_or_else(|| unavailable().into())
     }
 
     async fn stream_once(
+        (mut child, mut stdin, stdout): Process,
         bytes: &[u8],
         stalled: CancellationToken,
     ) -> Result<Option<(Info, Input)>, Error> {
-        let (mut child, mut stdin, stdout) = spawn(true)?;
         if let Err(error) = stdin.write_all(bytes).await {
             if error.kind() == io::ErrorKind::BrokenPipe {
                 return Ok(None);
@@ -411,8 +475,14 @@ impl Media {
             }
             return Ok(None);
         }
-        let reply: Reply = serde_json::from_slice(&header).map_err(|_| unavailable())?;
-        let info = reply.decode()?;
+        let response: StreamReply = serde_json::from_slice(&header).map_err(|_| unavailable())?;
+        tracing::info!(
+            provider_ms = response.provider_ms,
+            ffmpeg_ms = response.ffmpeg_ms,
+            success = response.reply.error.is_none(),
+            "Audio startup"
+        );
+        let info = response.reply.decode()?;
         let source = Playback {
             reader: AsyncAdapterStream::new(
                 Box::new(Pipe::new(reader, stalled, READ_TIMEOUT)),
@@ -541,6 +611,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn standby_expires_or_serves_one_request() -> Result<(), Error> {
+        let mut expired = standby(Duration::ZERO);
+        timeout(Duration::from_secs(5), expired.closed()).await?;
+
+        let (checkout, process) = oneshot::channel();
+        assert!(standby(STANDBY_LIFETIME).send(checkout).is_ok());
+        let bytes = encode(0, &mut json!({"query":"file:///private", "offset":0}))?;
+        let result = timeout(
+            Duration::from_secs(15),
+            Media::stream_once(process.await?, &bytes, CancellationToken::new()),
+        )
+        .await?;
+        assert!(result.is_err_and(|error| error.to_string().contains("public HTTP")));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn worker_rejects_private_links_and_still_accepts_plain_queries() -> Result<(), Error> {
         let media = Media::new().await?;
         for query in [
@@ -615,6 +702,7 @@ pump(sys.stdout.buffer, Silence(), packet)"#,
                 next_id: AtomicU64::new(1),
                 requests: Arc::new(Semaphore::new(1)),
                 starting: Semaphore::new(1),
+                spare: Mutex::new(None),
             },
             rx,
         )

@@ -5,6 +5,7 @@ mod moderation;
 mod music;
 mod panels;
 mod player;
+mod queue_store;
 mod status;
 mod webhooks;
 
@@ -54,10 +55,45 @@ impl Data {
     }
 }
 
+struct CommandClock {
+    started: std::time::Instant,
+    acknowledged: bool,
+}
+
+async fn acknowledge<T, E>(
+    ctx: Context<'_>,
+    response: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    let sent = std::time::Instant::now();
+    let result = response.await;
+    if let Some(mut clock) = ctx.invocation_data::<CommandClock>().await
+        && !clock.acknowledged
+    {
+        clock.acknowledged = result.is_ok();
+        info!(
+            command = ctx.command().name,
+            interaction = ctx.id(),
+            local_us = sent.duration_since(clock.started).as_micros() as u64,
+            ack_ms = clock.started.elapsed().as_millis() as u64,
+            success = result.is_ok(),
+            "Command acknowledgement"
+        );
+    }
+    result
+}
+
+async fn defer(ctx: Context<'_>) -> Result<(), Error> {
+    acknowledge(ctx, ctx.defer_ephemeral()).await?;
+    Ok(())
+}
+
 async fn reply(ctx: Context<'_>, text: impl Into<String>) -> Result<(), Error> {
     let embed = serenity::CreateEmbed::new().description(text);
-    ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
-        .await?;
+    acknowledge(
+        ctx,
+        ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true)),
+    )
+    .await?;
     Ok(())
 }
 
@@ -68,7 +104,7 @@ async fn dismiss(ctx: Context<'_>) {
 }
 
 async fn public(ctx: Context<'_>, text: impl Into<String>) -> Result<(), Error> {
-    ctx.defer_ephemeral().await?;
+    defer(ctx).await?;
     ctx.data()
         .webhooks
         .send(
@@ -251,6 +287,7 @@ async fn main() -> Result<(), Error> {
     let db = database(&setting("RUST_DATABASE").unwrap_or_else(|| "market-pliers.sqlite3".into()))
         .await?;
     features::init(&db).await?;
+    queue_store::init(&db).await?;
     status::init(&db).await?;
     let status = status::Status::new()?;
     let moderation = moderation::Moderation::new(&db).await?;
@@ -268,7 +305,24 @@ async fn main() -> Result<(), Error> {
         pre_command: |ctx| {
             Box::pin(async move {
                 if let Some(guild) = ctx.guild_id() {
-                    info!(%guild, command = ctx.command().name, "Command started");
+                    ctx.set_invocation_data(CommandClock {
+                        started: std::time::Instant::now(),
+                        acknowledged: false,
+                    })
+                    .await;
+                    info!(%guild, interaction = ctx.id(), command = ctx.command().name, "Command started");
+                }
+            })
+        },
+        post_command: |ctx| {
+            Box::pin(async move {
+                if let Some(clock) = ctx.invocation_data::<CommandClock>().await {
+                    info!(
+                        command = ctx.command().name,
+                        interaction = ctx.id(),
+                        handler_ms = clock.started.elapsed().as_millis() as u64,
+                        "Command completed"
+                    );
                 }
             })
         },
@@ -296,6 +350,7 @@ async fn main() -> Result<(), Error> {
                     lyrics: Default::default(),
                     player,
                 }));
+                queue_store::restore(&data, &ready.guilds).await?;
                 info!(user=%ready.user.name, "Connected to Discord");
                 let weak = Arc::downgrade(&data.0);
                 tokio::spawn(async move {

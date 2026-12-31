@@ -217,11 +217,14 @@ async fn features(ctx: Context<'_>) -> Result<(), Error> {
         .and_then(|m| m.permissions)
         .is_some_and(|p| p.manage_guild());
     let (embed, rows) = panel(ctx.data(), ctx.guild_id().unwrap(), manage).await?;
-    ctx.send(
-        poise::CreateReply::default()
-            .ephemeral(true)
-            .embed(embed)
-            .components(rows),
+    crate::acknowledge(
+        ctx,
+        ctx.send(
+            poise::CreateReply::default()
+                .ephemeral(true)
+                .embed(embed)
+                .components(rows),
+        ),
     )
     .await?;
     Ok(())
@@ -239,7 +242,7 @@ async fn toggle(
     #[description = "Feature to change"] system: Feature,
     #[description = "Set on or off, or omit to toggle"] enabled: Option<bool>,
 ) -> Result<(), Error> {
-    ctx.defer_ephemeral().await?;
+    crate::defer(ctx).await?;
     reply(
         ctx,
         change(

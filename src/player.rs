@@ -42,17 +42,18 @@ pub struct Item {
     pub info: Info,
     pub requester: String,
     pub instrumental: Option<Instrumental>,
+    pub restored_karaoke: bool,
 }
 impl Item {
     pub fn karaoke(&self) -> bool {
-        self.instrumental.is_some()
+        self.restored_karaoke || self.instrumental.is_some()
     }
 }
 
 pub struct Active {
     pub info: Info,
-    requester: String,
-    karaoke: bool,
+    pub(crate) requester: String,
+    pub(crate) karaoke: bool,
     pub lyrics: bool,
     pub handle: Option<TrackHandle>,
     pub paused: bool,
@@ -69,11 +70,22 @@ pub struct State {
     pub preparing: Option<Arc<CancellationToken>>,
     pub loading: Option<Arc<CancellationToken>>,
     pub idle: Option<CancellationToken>,
+    pub preload: Option<CancellationToken>,
     pub cooldowns: HashMap<UserId, Instant>,
     pub notice: String,
     driver: Option<CancellationToken>,
 }
 impl State {
+    pub fn saved(&self) -> bool {
+        self.voice.is_none() && !self.queue.is_empty()
+    }
+
+    // Serialize writes under the room lock so older snapshots can't win a race.
+    pub async fn persist(&self, data: &Data, guild: GuildId) {
+        if let Err(error) = crate::queue_store::save(&data.db, guild, self).await {
+            warn!(%guild, %error, "Couldn't save playback queue");
+        }
+    }
     pub fn pending(&self) -> bool {
         self.preparing.is_some() || self.loading.is_some()
     }
@@ -81,6 +93,7 @@ impl State {
         self.current.is_some() || !self.queue.is_empty() || self.pending()
     }
     pub fn skip(&mut self) -> bool {
+        self.invalidate_preload();
         self.looping = false;
         if let Some(active) = &self.current {
             active.stop.cancel();
@@ -94,6 +107,7 @@ impl State {
         true
     }
     fn disable(&mut self, karaoke: bool) {
+        self.invalidate_preload();
         self.queue.retain(|item| item.karaoke() != karaoke);
         if let Some(token) = if karaoke {
             &self.preparing
@@ -169,7 +183,10 @@ impl Player {
     }
     pub async fn disable(&self, ctx: &serenity::Context, data: &Data, guild: GuildId, key: &str) {
         let room = self.room(guild).await;
-        room.state.lock().await.disable(key == "karaoke");
+        let mut state = room.state.lock().await;
+        state.disable(key == "karaoke");
+        state.persist(data, guild).await;
+        drop(state);
         room.refresh(ctx, data, guild, false, None).await;
     }
     pub async fn disconnect(
@@ -214,6 +231,8 @@ impl Player {
         }
         state.voice = None;
         state.queue.clear();
+        state.invalidate_preload();
+        state.persist(data, guild).await;
         state.looping = false;
         // The disconnected panel already shows the status. Keep the last
         // playback failure visible after the idle grace period expires.
@@ -341,6 +360,7 @@ async fn connect(
     guild: GuildId,
     channel: ChannelId,
 ) -> Result<Arc<Mutex<songbird::Call>>, Error> {
+    let started = Instant::now();
     let manager = &data.player.voice;
     // current_channel can still be set after a failed join. Ask Songbird to
     // verify the driver connection before handing over the next track.
@@ -348,7 +368,10 @@ async fn connect(
         Some(call) => call.lock().await.current_connection().is_none(),
         None => true,
     };
-    let call = manager.join(guild, channel).await?;
+    let joined = manager.join(guild, channel).await;
+    info!(%guild, arriving, voice_ms = started.elapsed().as_millis() as u64,
+         success = joined.is_ok(), "Voice connection");
+    let call = joined?;
     if arriving && data.enabled(guild, "join_sound").await? && data.player.join_file.is_file() {
         let (_, end) = play(&call, File::new(data.player.join_file.clone()).into(), None).await;
         let _ = end.await;
@@ -382,6 +405,59 @@ async fn open(
         .make_playable_async(codecs::get_codec_registry(), codecs::get_probe())
         .await?;
     Ok((info, ready))
+}
+
+type Audio = Result<(Info, Input), Error>;
+
+async fn setup_audio(
+    data: &Data,
+    guild: GuildId,
+    item: &Item,
+    offset: u64,
+    stalled: CancellationToken,
+    preload: bool,
+) -> Audio {
+    let started = Instant::now();
+    let result = open(data, item, offset, stalled).await;
+    info!(%guild, offset, preload, audio_ms = started.elapsed().as_millis() as u64,
+         success = result.is_ok(), "Audio setup");
+    result
+}
+
+// The driver owns the future, including its input and media worker. It can
+// continue polling the same request across the transition without spawning.
+struct Preload<'a> {
+    audio: std::pin::Pin<Box<dyn Future<Output = Audio> + Send + 'a>>,
+    stalled: CancellationToken,
+}
+
+impl State {
+    pub fn invalidate_preload(&mut self) {
+        if let Some(token) = self.preload.take() {
+            token.cancel();
+        }
+    }
+
+    fn preload_front(&mut self) -> Option<(Item, CancellationToken)> {
+        let active = self.current.as_ref()?;
+        let item = self.queue.front()?;
+        if active.paused || active.stop.is_cancelled() || self.looping || item.restored_karaoke {
+            return None;
+        }
+        let next = Item {
+            info: item.info.clone(),
+            requester: String::new(),
+            instrumental: item.instrumental.clone(),
+            restored_karaoke: false,
+        };
+        let token = CancellationToken::new();
+        self.preload = Some(token.clone());
+        Some((next, token))
+    }
+}
+
+fn preload_delay(duration: u64, offset: u64, position: Duration) -> Duration {
+    Duration::from_secs(duration.saturating_sub(offset).saturating_sub(8)).saturating_sub(position)
 }
 
 async fn loading_post(pending: &mut Option<oneshot::Receiver<Post>>) -> Option<Post> {
@@ -445,6 +521,54 @@ impl Room {
             }
         });
     }
+    async fn prepare_next<'a>(
+        &self,
+        data: &'a Data,
+        guild: GuildId,
+        handle: &TrackHandle,
+        duration: Option<u64>,
+        offset: u64,
+        slot: &mut Option<Preload<'a>>,
+    ) {
+        let Some(duration) = duration.filter(|d| *d > offset) else {
+            return;
+        };
+        while let Ok(state) = handle.get_info().await {
+            let delay = preload_delay(duration, offset, state.position);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            let candidate = self.state.lock().await.preload_front();
+            let Some((next, cancel)) = candidate else {
+                // A song may be queued or resumed during the final seconds.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            };
+            let stalled = CancellationToken::new();
+            let signal = stalled.clone();
+            let pending = slot.insert(Preload {
+                audio: Box::pin(
+                    async move { setup_audio(data, guild, &next, 0, signal, true).await },
+                ),
+                stalled,
+            });
+            tokio::select! { biased;
+                _ = cancel.cancelled() => {}
+                result = tokio::time::timeout(data.player.timeout, &mut pending.audio) => {
+                    match result {
+                        Ok(result) => pending.audio = Box::pin(std::future::ready(result)),
+                        Err(_) => {
+                            warn!(%guild, "Preload failed, using normal startup at transition");
+                            *slot = None;
+                        }
+                    }
+                    cancel.cancelled().await;
+                }
+            }
+            *slot = None;
+        }
+    }
     async fn drive(
         &self,
         ctx: &serenity::Context,
@@ -452,9 +576,15 @@ impl Room {
         guild: GuildId,
         mut first: Option<oneshot::Receiver<Post>>,
     ) {
+        let mut preload: Option<Preload<'_>> = None;
         let mut notice = String::new();
         loop {
             let mut s = self.state.lock().await;
+            // Claim the slot atomically with the queue head. An invalidation
+            // can race the end event even after preparation completed.
+            if s.preload.take().is_none() {
+                preload = None;
+            }
             let Some(mut item) = s.queue.pop_front() else {
                 s.notice = notice;
                 s.driver = None;
@@ -493,6 +623,21 @@ impl Room {
             let mut retried = false;
             let mut fresh = true;
             loop {
+                if item.restored_karaoke {
+                    let prepared = tokio::select! { biased;
+                        _ = stop.cancelled() => break,
+                        result = data.media.instrumental(&item.info.webpage_url) => result,
+                    };
+                    let Ok((info, audio)) = prepared else {
+                        warn!(%guild, outcome = "restore_failed", "Couldn't restore karaoke");
+                        notice = "Couldn't prepare the saved karaoke track. Skipping.".into();
+                        self.state.lock().await.looping = false;
+                        break;
+                    };
+                    item.info = info;
+                    item.instrumental = Some(audio);
+                    item.restored_karaoke = false;
+                }
                 let (voice, text) = {
                     let s = self.state.lock().await;
                     let (Some(voice), Some(text)) = (s.voice, s.text) else {
@@ -501,14 +646,24 @@ impl Room {
                     (voice, text)
                 };
                 let started = Instant::now();
-                let stalled = CancellationToken::new();
+                let prepared = preload.take();
+                let preloaded = prepared.is_some();
+                let stalled = prepared
+                    .as_ref()
+                    .map(|p| p.stalled.clone())
+                    .unwrap_or_default();
                 let setup = async {
                     tokio::try_join!(
                         async { connect(data, guild, voice).await.map_err(|e| ("voice", e)) },
                         async {
-                            open(data, &item, offset, stalled.clone())
-                                .await
-                                .map_err(|e| ("audio", e))
+                            match prepared {
+                                Some(next) => next.audio.await,
+                                None => {
+                                    setup_audio(data, guild, &item, offset, stalled.clone(), false)
+                                        .await
+                                }
+                            }
+                            .map_err(|e| ("audio", e))
                         }
                     )
                 };
@@ -526,7 +681,7 @@ impl Room {
                             Ok(Err((stage, _))) => (stage, "Couldn't open or decode the audio.".into()),
                             _ => ("timeout", "Playback startup timed out.".into()),
                         };
-                        warn!(%guild, title=?log_title(&item.info), stage, setup_ms, offset, %reason, "Playback startup failed");
+                        warn!(%guild, title=?log_title(&item.info), stage, setup_ms, offset, preloaded, outcome = "startup_failed", %reason, "Playback startup failed");
                         notice = if item.info.title.contains("://") {
                             format!("Couldn't play that link. {reason} Skipping.")
                         } else {
@@ -544,7 +699,7 @@ impl Room {
                 }
                 item.info = info;
                 let (handle, end) = play(&call, input, Some(guild)).await;
-                info!(%guild, title=?log_title(&item.info), setup_ms, offset, karaoke, "Audio ready");
+                info!(%guild, title=?log_title(&item.info), setup_ms, offset, karaoke, preloaded, "Audio ready");
                 let mut s = self.state.lock().await;
                 let Some(active) = s.current.as_mut() else {
                     let _ = handle.stop();
@@ -555,6 +710,7 @@ impl Room {
                 active.paused = false;
                 let enabled = active.lyrics;
                 s.notice = std::mem::take(&mut notice);
+                s.persist(data, guild).await;
                 drop(s);
                 data.lyrics
                     .start(
@@ -573,6 +729,10 @@ impl Room {
                 let (played, error) = tokio::select! {biased;
                     _=stop.cancelled()=>{let _=handle.stop();break;},
                     result=end=>result.unwrap_or((0,true)),
+                    _ = async {
+                        self.prepare_next(data, guild, &handle, item.info.duration, offset, &mut preload).await;
+                        std::future::pending::<()>().await
+                    } => unreachable!(),
                 };
                 let elapsed = offset + played;
                 let stalled = stalled.is_cancelled();
@@ -593,7 +753,10 @@ impl Room {
                     let retry = !retried
                         && !karaoke
                         && (url.starts_with("https://") || url.starts_with("http://"));
-                    warn!(%guild, title=?log_title(&item.info), elapsed, stalled, error, retry, "Playback interrupted");
+                    warn!(%guild, title=?log_title(&item.info), elapsed, stalled, error, retry,
+                         outcome = if retry { "retry" } else { "interrupted" }, "Playback interrupted");
+                    s.invalidate_preload();
+                    preload = None;
                     if retry {
                         offset = elapsed;
                         retried = true;
@@ -603,10 +766,12 @@ impl Room {
                     notice = "Playback was interrupted. Skipping.".into();
                     break;
                 }
-                info!(%guild, title=?log_title(&item.info), elapsed, "Playback finished");
+                info!(%guild, title=?log_title(&item.info), elapsed, retried, outcome = "finished", "Playback finished");
                 if !s.looping {
                     break;
                 }
+                s.invalidate_preload();
+                preload = None;
                 retried = false;
                 offset = 0;
             }
@@ -623,7 +788,14 @@ impl Room {
                     },
                 )
                 .await;
-            self.state.lock().await.current = None;
+            let mut s = self.state.lock().await;
+            if stop.is_cancelled() {
+                info!(%guild, outcome = "skipped", "Playback skipped");
+                s.invalidate_preload();
+                preload = None;
+            }
+            s.current = None;
+            s.persist(data, guild).await;
         }
     }
 }
@@ -631,6 +803,51 @@ impl Room {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preload_window_accounts_for_recovery_and_playback_position() {
+        assert_eq!(
+            preload_delay(180, 120, Duration::from_millis(51500)),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            preload_delay(180, 120, Duration::from_secs(55)),
+            Duration::ZERO
+        );
+        assert_eq!(preload_delay(5, 0, Duration::ZERO), Duration::ZERO);
+    }
+
+    #[test]
+    fn skip_discards_prepared_audio_and_blocks_repreparation() {
+        let mut state = State {
+            current: Some(Active {
+                info: Info::default(),
+                requester: String::new(),
+                karaoke: false,
+                lyrics: false,
+                handle: None,
+                paused: false,
+                stop: CancellationToken::new(),
+            }),
+            ..Default::default()
+        };
+        state.queue.push_back(Item {
+            info: Info::default(),
+            requester: String::new(),
+            instrumental: None,
+            restored_karaoke: true,
+        });
+        assert!(state.preload_front().is_none());
+        state.queue.front_mut().unwrap().restored_karaoke = false;
+        state.looping = true;
+        assert!(state.preload_front().is_none());
+        state.looping = false;
+        let (_, cancel) = state.preload_front().unwrap();
+        assert!(state.skip());
+        assert!(cancel.is_cancelled());
+        assert!(state.preload_front().is_none());
+        assert_eq!(state.queue.len(), 1);
+    }
+
     #[test]
     fn playback_logs_exclude_unresolved_queries_and_signed_links() {
         let mut info = Info {

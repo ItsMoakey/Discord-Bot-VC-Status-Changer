@@ -423,7 +423,7 @@ async fn vcadd(
     if !ctx.data().status.looks_like_emoji(emoji) || emoji.encode_utf16().count() > STATUS_LIMIT {
         return reply(ctx, "Use a server emoji or Unicode emoji.").await;
     }
-    ctx.defer_ephemeral().await?;
+    crate::defer(ctx).await?;
     let previous = set_emoji(&ctx.data().db, guild, id, Some(emoji)).await?;
     let channel = if previous.as_deref() != Some(emoji) {
         voice(ctx, id)
@@ -450,7 +450,7 @@ async fn vcdelete(
         )
         .await;
     }
-    ctx.defer_ephemeral().await?;
+    crate::defer(ctx).await?;
     let Some(removed) = set_emoji(&ctx.data().db, guild, id, None).await? else {
         return reply(ctx, format!("<@{id}> doesn't have an emoji assigned.")).await;
     };
@@ -541,7 +541,7 @@ async fn vcstatus(
         )
         .await;
     }
-    ctx.defer_ephemeral().await?;
+    crate::defer(ctx).await?;
     let label = sync(
         ctx.serenity_context(),
         ctx.data(),
@@ -586,7 +586,7 @@ async fn vctoggle(ctx: Context<'_>) -> Result<(), Error> {
         )
         .await;
     };
-    ctx.defer_ephemeral().await?;
+    crate::defer(ctx).await?;
     if toggle_pause(&ctx.data().db, guild, id).await? {
         reply(ctx, format!("Paused <#{id}>.")).await
     } else {

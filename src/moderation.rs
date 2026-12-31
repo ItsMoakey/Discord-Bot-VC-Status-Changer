@@ -265,7 +265,7 @@ async fn configure(ctx: Context<'_>, target: Member, seconds: Option<i64>) -> Re
     if let Some(reason) = reason {
         return reply(ctx, reason).await;
     }
-    ctx.defer_ephemeral().await?;
+    crate::defer(ctx).await?;
     let user = target.user.id;
     let self_test = user == actor.user.id;
     let changed = data

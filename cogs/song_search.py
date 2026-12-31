@@ -7,6 +7,7 @@ import threading
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from time import monotonic
 
 import discord
 import requests
@@ -20,6 +21,8 @@ from cogs.music_controls import fmt_duration
 log = logging.getLogger("musicbot.search")
 RESULT_LIMIT = 10
 SEARCH_TIMEOUT = 2.0
+CACHE_SECONDS = 30
+CACHE_LIMIT = 48
 _worker = threading.local()
 
 
@@ -41,6 +44,7 @@ class SongSearch:
         # Slow suggestions must not take playback's lookup slots or executor threads.
         self.workers = ThreadPoolExecutor(max_workers=3, thread_name_prefix="song-search")
         self.latest: dict[int, int] = {}
+        self.cache: OrderedDict[str, tuple[float, list[app_commands.Choice[str]]]] = OrderedDict()
         self.recent: OrderedDict[str, tuple[str, int]] = OrderedDict()
 
     def close(self):
@@ -59,6 +63,16 @@ class SongSearch:
             except ValueError:
                 return []
 
+            key = query.casefold()
+            if cached := self.cache.get(key):
+                expires, choices = cached
+                if expires > monotonic() and all(choice.value in self.recent for choice in choices):
+                    self.cache.move_to_end(key)
+                    for choice in choices:
+                        self.recent.move_to_end(choice.value)
+                    return choices
+                del self.cache[key]
+
             # Wait for a pause in typing. Discord needs a reply within three seconds.
             await asyncio.sleep(0.2)
             if self.latest.get(user_id) != interaction.id:
@@ -71,7 +85,13 @@ class SongSearch:
                 return []
             if self.latest.get(user_id) != interaction.id:
                 return []
-            return self._choices(rows)
+            choices = self._choices(rows)
+            if choices:
+                self.cache[key] = (monotonic() + CACHE_SECONDS, choices)
+                self.cache.move_to_end(key)
+                if len(self.cache) > CACHE_LIMIT:
+                    self.cache.popitem(last=False)
+            return choices
         finally:
             if self.latest.get(user_id) == interaction.id:
                 del self.latest[user_id]
