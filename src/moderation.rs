@@ -107,7 +107,7 @@ impl Moderation {
         let embed_domain = std::env::var("EMBED_DOMAIN")
             .ok()
             .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "fxinstagram.com".into());
+            .unwrap_or_else(|| "oginstagram.com".into());
         Ok(Self {
             guilds,
             limits,
