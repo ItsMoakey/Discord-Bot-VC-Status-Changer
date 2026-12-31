@@ -12,7 +12,7 @@ log = logging.getLogger("instagram_embed")
 # Instagram no longer embeds in Discord, so posted links are re-posted with the host swapped
 # for an embed proxy. Set EMBED_DOMAIN to point at your own self-hosted instance instead
 # (e.g. "ig.itsmoakey.net").
-EMBED_DOMAIN = os.getenv("EMBED_DOMAIN") or "fxinstagram.com"
+EMBED_DOMAIN = os.getenv("EMBED_DOMAIN") or "oginstagram.com"
 
 # Matches post / reel / tv / share links. The lookbehind skips links wrapped in <...>,
 # which is how users deliberately suppress an embed.

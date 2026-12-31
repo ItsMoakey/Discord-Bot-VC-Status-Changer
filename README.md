@@ -23,7 +23,7 @@ The choices are **Voice channel statuses**, **Instagram embeds**, **Music**, **K
 
 ### Instagram embeds
 
-Set `EMBED_DOMAIN=oginstagram.com` in `.env` to use OGInstagram. When someone shares an Instagram post, reel, or share link, the bot posts the OGInstagram preview through a reusable webhook and hides the original empty preview.
+The bot uses OGInstagram (`oginstagram.com`) by default. When someone shares an Instagram post, reel, or share link, the bot posts the preview through a reusable webhook and hides the original empty preview.
 
 - Enable **Message Content Intent** for the bot in the Developer Portal (Bot → Privileged Gateway Intents), otherwise it can't see links.
 - Give the bot **Send Messages**, **Embed Links**, **Manage Webhooks**, and **Manage Messages** (the latter is only needed to hide the original preview).
