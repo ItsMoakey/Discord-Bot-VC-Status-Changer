@@ -1,4 +1,4 @@
-"""Optional karaoke separation, with cancellable preparation and LRCLIB lyrics."""
+"""Cancellable karaoke preparation and instrumental caching."""
 
 from __future__ import annotations
 
@@ -16,17 +16,9 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
-import discord
-from discord import app_commands
-from discord.ext import commands
-
 from yt_dlp.utils import DownloadError
-from cogs.lyrics import LyricsSession
-from cogs.messages import PublicMessageError
-from cogs.audio import extract_info, is_playlist_url, stream_candidates, stream_input_options, validate_query
+from cogs.audio import extract_info, stream_candidates, stream_input_options
 from cogs.media_safety import validate_url
-from cogs.player import Track
-from cogs.song_search import suggest_songs
 
 log = logging.getLogger("musicbot.karaoke")
 PCM_RATE = 44100
@@ -235,57 +227,6 @@ async def prepare_audio(info: dict, lookup, max_seconds: int | None = None) -> I
         raise
 
 
-class KaraokeSession(LyricsSession):
-    """Prepared instrumental resources, with the shared optional lyrics display."""
-
-    def __init__(self, instrumental: Instrumental, interaction, title: str, info: dict):
-        super().__init__(interaction.client, interaction.channel, title, info=info, enabled=True)
-        self.instrumental = instrumental
-        self.enqueued = False
-
-    @property
-    def audio_path(self) -> str | None:
-        return self.instrumental.audio_path if self.instrumental else None
-
-    def release_audio(self) -> None:
-        try:
-            super().release_audio()
-        finally:
-            if self.instrumental:
-                # FFmpeg holds the file open on Windows until source cleanup.
-                self.instrumental.release()
-                self.instrumental = None
-
-
-class PreparationProgress:
-    """One durable webhook message for the entire preparation lifecycle."""
-
-    def __init__(self, interaction: discord.Interaction):
-        self.interaction = interaction
-        self.message: discord.WebhookMessage | None = None
-
-    async def start(self) -> None:
-        self.message = await self.interaction.client.messages.send(
-            self.interaction.channel, "Preparing the instrumental. This may take a few minutes.",
-        )
-        try:
-            await self.interaction.delete_original_response()
-        except discord.HTTPException:
-            pass
-
-    async def finish(self, accepted: bool) -> None:
-        if self.message is None:
-            return
-        text = (
-            "Karaoke ready."
-            if accepted else "Karaoke not queued."
-        )
-        try:
-            await self.interaction.client.messages.edit(self.message, text)
-        except PublicMessageError:
-            log.warning("Couldn't finalize karaoke preparation progress")
-
-
 @dataclass
 class _Preparation:
     query: str
@@ -294,10 +235,8 @@ class _Preparation:
     waiters: int = 0
 
 
-class Karaoke(commands.Cog):
-    def __init__(self, bot: commands.Bot):
-        self.bot = bot
-        self.preparations: dict[int, asyncio.Task] = {}
+class Karaoke:
+    def __init__(self):
         self.heavy_jobs = asyncio.Semaphore(_positive_setting("KARAOKE_CONCURRENCY", 2))
         self.max_seconds = _positive_setting("KARAOKE_MAX_SECONDS", DEFAULT_MAX_SECONDS)
         self.pending: dict[str, _Preparation] = {}
@@ -307,12 +246,10 @@ class Karaoke(commands.Cog):
             raise ValueError("KARAOKE_CACHE_MB must be a non-negative integer.")
         self.cache = InstrumentalCache(cache_mb * 1024 * 1024)
 
-    async def prepare_instrumental(self, query: str, music, progress: PreparationProgress | None = None) -> Instrumental:
+    async def prepare_instrumental(self, query: str, music) -> Instrumental:
         cached = self.cache.acquire(query)
         if cached is not None:
             return cached
-        if progress is not None:
-            await progress.start()
         job = self.resolved.get(query) or self.pending.get(query)
         if job is None:
             job = self.pending[query] = _Preparation(query, asyncio.create_task(self._prepare(query, music)))
@@ -370,124 +307,3 @@ class Karaoke(commands.Cog):
                 return item
         # Different searches resolved to the same song. Don't occupy a worker waiting for it.
         return await self._acquire(existing)
-
-    @app_commands.command(name="karaoke", description="Play a song without vocals, with lyrics")
-    @app_commands.describe(query="Type to find a song, or paste a single song link")
-    @app_commands.autocomplete(query=suggest_songs)
-    @app_commands.guild_only()
-    async def karaoke(self, interaction: discord.Interaction, query: str) -> None:
-        music = self.bot.get_cog("Music")
-        if music is None:
-            return await interaction.response.send_message("Music is unavailable.", ephemeral=True)
-        await self._karaoke(interaction, query, music)
-
-    async def _karaoke(self, interaction: discord.Interaction, query: str, music) -> None:
-        guild = interaction.guild
-        if not self.bot.features.enabled(guild.id, "karaoke"):
-            return await interaction.response.send_message("Karaoke is disabled in this server.", ephemeral=True)
-        voice = getattr(interaction.user, "voice", None)
-        if not voice or not voice.channel:
-            return await interaction.response.send_message("Join a voice channel first.", ephemeral=True)
-        active_voice = guild.voice_client
-        if active_voice and active_voice.channel != voice.channel:
-            return await self.bot.messages.reply(
-                interaction, "Join my voice channel to prepare karaoke.", ephemeral=True,
-            )
-        query = query.strip()
-        try:
-            validate_query(query)
-        except ValueError as error:
-            return await interaction.response.send_message(str(error), ephemeral=True)
-        if is_playlist_url(query):
-            return await interaction.response.send_message(
-                "Use a single song, not a playlist.", ephemeral=True,
-            )
-        if guild.id in self.preparations:
-            return await interaction.response.send_message("Already preparing karaoke. Please wait.", ephemeral=True)
-        if not await music.admit_request(interaction):
-            return
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        # Another request may have entered during defer. Only reserve space after admission.
-        if guild.id in self.preparations:
-            return await music.fail(interaction, "Already preparing karaoke. Please wait.")
-        async with music.preparing_track(guild):
-            await self._prepare_request(interaction, query, music, voice.channel)
-
-    async def _prepare_request(self, interaction, query: str, music, channel) -> None:
-        guild = interaction.guild
-        task = asyncio.current_task()
-        state = music.state(guild)
-        self.preparations[guild.id] = task
-        state.karaoke_request = (channel, task)
-        instrumental = None
-        session = None
-        accepted = False
-        progress = PreparationProgress(interaction)
-        try:
-            instrumental = await self.prepare_instrumental(query, music, progress)
-            info = instrumental.info
-            if not self.bot.features.enabled(guild.id, "karaoke"):
-                raise PreparationError("Karaoke was disabled while this track was being prepared.")
-            title = str(info.get("title") or "Karaoke")
-            session = KaraokeSession(instrumental, interaction, title, info)
-            instrumental = None  # The session now owns the cache lease, if any.
-            await session.publish()
-            track = Track(
-                title=title, webpage_url=info["webpage_url"], duration=info.get("duration"),
-                requester=interaction.user.mention, karaoke=session, lyrics=session,
-            )
-            accepted = await music.enqueue_prepared(interaction, track)
-        except asyncio.CancelledError:
-            log.info("Karaoke request cancelled")
-            try:
-                await music.fail(interaction, "Karaoke preparation cancelled.")
-            except discord.HTTPException:
-                pass
-            raise
-        except (PreparationError, PublicMessageError) as error:
-            log.warning("Karaoke request failed: %s", type(error).__name__)
-            await music.fail(interaction, str(error))
-        except discord.HTTPException as error:
-            log.warning("Karaoke Discord operation failed (HTTP %s)", error.status)
-            try:
-                await music.fail(interaction, "Couldn't send karaoke messages or join voice. Check the bot's Send Messages, Embed Links, Connect and Speak permissions.")
-            except discord.HTTPException:
-                pass
-        except Exception as error:
-            log.error("Karaoke preparation failed: %s", type(error).__name__)
-            await music.fail(interaction, "Couldn't prepare karaoke. Check the bot logs.")
-        finally:
-            if self.preparations.get(guild.id) is task:
-                self.preparations.pop(guild.id, None)
-            if state.karaoke_request and state.karaoke_request[1] is task:
-                state.karaoke_request = None
-            try:
-                if session is not None and not session.enqueued:
-                    await session.finish("Not queued")
-            finally:
-                if instrumental is not None:
-                    instrumental.release()
-                await progress.finish(accepted)
-                if accepted and progress.message is None:
-                    try:
-                        await interaction.delete_original_response()
-                    except discord.HTTPException:
-                        pass
-
-    async def on_feature_toggle(self, guild: discord.Guild, feature: str, enabled: bool) -> None:
-        if feature == "karaoke" and not enabled:
-            task = self.preparations.get(guild.id)
-            if task and task is not asyncio.current_task():
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-
-    async def cog_unload(self) -> None:
-        tasks = list(self.preparations.values())
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        self.cache.clear()
-
-
-async def setup(bot: commands.Bot) -> None:
-    await bot.add_cog(Karaoke(bot))

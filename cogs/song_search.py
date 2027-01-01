@@ -16,7 +16,6 @@ from ytmusicapi import YTMusic
 from ytmusicapi.exceptions import YTMusicError
 
 from cogs.media_safety import validate_query
-from cogs.music_controls import fmt_duration
 
 log = logging.getLogger("musicbot.search")
 RESULT_LIMIT = 10
@@ -126,8 +125,9 @@ class SongSearch:
         return choices
 
 
-async def suggest_songs(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
-    music = interaction.client.get_cog("Music")
-    if music is None or interaction.guild_id is None:
-        return []
-    return await music.songs.choices(interaction, current)
+def fmt_duration(seconds: int | None) -> str:
+    if not seconds:
+        return "live/unknown"
+    m, s = divmod(int(seconds), 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"

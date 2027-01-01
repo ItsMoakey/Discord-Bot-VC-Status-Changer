@@ -199,7 +199,7 @@ class Worker:
 
         self.output = output
         self.songs = song_search.SongSearch()
-        self.karaoke = karaoke.Karaoke(None)
+        self.karaoke = karaoke.Karaoke()
         self.lookups = ThreadPoolExecutor(max_workers=4, thread_name_prefix="media")
         self.tasks: dict[int, asyncio.Task] = {}
         self.leases: dict[int, karaoke.Instrumental] = {}

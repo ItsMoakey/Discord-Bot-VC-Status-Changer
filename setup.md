@@ -49,7 +49,7 @@ Edit `.env` using [`.env.example`](.env.example) as a reference. Don't commit it
 
 | Variable | Value |
 | --- | --- |
-| `RUST_DISCORD_TOKEN` | Required. Use the token from the Bot page. `DISCORD_TOKEN` is only for the legacy Python gateway. |
+| `RUST_DISCORD_TOKEN` | Required. Use the token from the Bot page. |
 | `RUST_MEDIA_PYTHON` | `python` works in the activated environment. For a service, use the absolute interpreter path shown by `python -c "import sys; print(sys.executable)"`. |
 | `DEV_GUILD_ID` | Your test server ID. Leave blank for global registration of shared commands. |
 | `RUST_DATABASE` | Defaults to `market-pliers.sqlite3`. Use a persistent, writable directory for the database and SQLite sidecar files. |
@@ -71,6 +71,8 @@ cargo run --locked --release
 Wait for command sync and **Connected to Discord**. Open `/features` in the test server, join a voice channel and try `/play` with a public recording you have permission to stream. Check `/queue` and `/leave`. If commands are missing, check the installation scopes and `DEV_GUILD_ID`. If voice connects without audio, check the worker interpreter, FFmpeg and the provider error in the logs.
 
 ### Moving from the Python gateway
+
+The last standalone Python bot and its installation instructions are archived at [python-final](https://github.com/ItsMoakey/Discord-Bot-VC-Status-Changer/tree/python-final).
 
 Stop `vc_status_bot.py` before switching the same bot to Rust. Back up the existing JSON files and keep their paths configured on first launch. Rust imports settings, VC emoji assignments and playback panel references into SQLite. It doesn't write changes back to the JSON files. Keep the same `RUST_DATABASE` path across upgrades.
 
